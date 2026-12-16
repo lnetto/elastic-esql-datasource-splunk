@@ -12,9 +12,14 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 > **Status: experimental.** ES|QL Data Federation is itself experimental in Elasticsearch 9.5, and this plugin builds on its internal SPI. Each plugin zip works with exactly one Elasticsearch version. This is a community project, not an official Elastic product.
 
+> **Elasticsearch 9.5.4 and 9.5.5 only, for now.** From 9.5.6 Elasticsearch refuses connector plugins like this one
+> for `FROM <dataset>` queries ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)):
+> they install, but every query fails with `cannot be read through non-file source type`. The 9.5.6+ zips have been
+> withdrawn from the releases. Support for newer versions needs a redesign, which is in progress.
+
 ## Requirements
 
-- **Elasticsearch 9.5.4 or later**, self-managed, Docker or Elastic Cloud Hosted. Serverless doesn't support plugins. For a version without a release zip, [build from source](#build-from-source).
+- **Elasticsearch 9.5.4 or 9.5.5**, self-managed, Docker or Elastic Cloud Hosted. Serverless doesn't support plugins. For a version without a release zip, [build from source](#build-from-source).
 - A license that includes ES|QL Data Federation (Enterprise, or a trial).
 - Read access to the Splunk buckets from every Elasticsearch node, either:
   - in an S3 bucket (AWS or S3-compatible), or
@@ -22,7 +27,7 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 ## Install
 
-Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases are added automatically within a day.
+Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases up to `maxEsVersion` are added automatically within a day.
 
 ### Self-managed
 
