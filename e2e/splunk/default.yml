@@ -1,0 +1,50 @@
+# splunk-ansible defaults for the e2e Splunk (SPLUNK_DEFAULTS_URL): the indexes, written before Splunk first starts.
+splunk:
+  conf:
+    - key: indexes
+      value:
+        directory: /opt/splunk/etc/system/local
+        content:
+          # SmartStore on the e2e S3 server (SeaweedFS), path-style URLs
+          "volume:e2e_remote":
+            storageType: remote
+            path: s3://smartstore/volume
+            remote.s3.access_key: e2eaccesskey
+            remote.s3.secret_key: e2esecretkey0123456789
+            remote.s3.endpoint: http://s3:8333
+            remote.s3.auth_region: us-east-1
+            remote.s3.signature_version: v4
+            remote.s3.url_version: v1
+          # one SmartStore index per journal compression; e2e_empty never gets an event
+          e2e_gzip:
+            homePath: $SPLUNK_DB/e2e_gzip/db
+            coldPath: $SPLUNK_DB/e2e_gzip/colddb
+            thawedPath: $SPLUNK_DB/e2e_gzip/thaweddb
+            remotePath: volume:e2e_remote/$_index_name
+            journalCompression: gzip
+          e2e_zstd:
+            homePath: $SPLUNK_DB/e2e_zstd/db
+            coldPath: $SPLUNK_DB/e2e_zstd/colddb
+            thawedPath: $SPLUNK_DB/e2e_zstd/thaweddb
+            remotePath: volume:e2e_remote/$_index_name
+            journalCompression: zstd
+          e2e_lz4:
+            homePath: $SPLUNK_DB/e2e_lz4/db
+            coldPath: $SPLUNK_DB/e2e_lz4/colddb
+            thawedPath: $SPLUNK_DB/e2e_lz4/thaweddb
+            remotePath: volume:e2e_remote/$_index_name
+            journalCompression: lz4
+          e2e_empty:
+            homePath: $SPLUNK_DB/e2e_empty/db
+            coldPath: $SPLUNK_DB/e2e_empty/colddb
+            thawedPath: $SPLUNK_DB/e2e_empty/thaweddb
+            remotePath: volume:e2e_remote/$_index_name
+          # classic (non-SmartStore) indexes on the filesystem Elasticsearch mounts read-only (splunkfs://)
+          e2e_fs:
+            homePath: /splunkfs/e2e_fs/db
+            coldPath: /splunkfs/e2e_fs/colddb
+            thawedPath: /splunkfs/e2e_fs/thaweddb
+          e2e_fs_empty:
+            homePath: /splunkfs/e2e_fs_empty/db
+            coldPath: /splunkfs/e2e_fs_empty/colddb
+            thawedPath: /splunkfs/e2e_fs_empty/thaweddb

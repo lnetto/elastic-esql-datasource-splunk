@@ -1,3 +1,4 @@
 plugin/build/
 plugin/.gradle/
 plugin/es-libs/
+e2e/out/

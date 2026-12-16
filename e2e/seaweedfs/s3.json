@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "e2e",
+      "credentials": [{ "accessKey": "e2eaccesskey", "secretKey": "e2esecretkey0123456789" }],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

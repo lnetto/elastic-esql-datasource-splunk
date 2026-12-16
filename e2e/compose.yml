@@ -1,0 +1,52 @@
+# Elasticsearch with the plugin baked in (e2e/run.sh builds ES_IMAGE from docker/Dockerfile), a real Splunk
+# Enterprise writing the buckets, and SeaweedFS as the S3 server holding Splunk's SmartStore volume.
+# Host ports are ephemeral (127.0.0.1::port): other harnesses may run on this machine at the same time.
+services:
+  es:
+    image: ${ES_IMAGE:?run through e2e/run.sh}
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ES_PASSWORD}
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: trial
+      esql.federation.enabled: "true"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      # README "Buckets on a shared filesystem": the share is mounted read-only under path.repo
+      path.repo: /mnt/splunk
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    volumes: ["splunkfs:/mnt/splunk:ro"]
+    ports: ["127.0.0.1::9200"]
+
+  # S3 server for SmartStore (MinIO images aren't available here); credentials in seaweedfs/s3.json
+  s3:
+    image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION:-latest}
+    command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -volume.max=20 -master.volumeSizeLimitMB=256
+    volumes: ["./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro"]
+    ports: ["127.0.0.1::8333", "127.0.0.1::8888"]
+
+  # the shared filesystem starts empty and root-owned; let Splunk (its own user) write to it
+  splunkfs-init:
+    image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION:-latest}
+    entrypoint: ["sh", "-c", "chmod 1777 /splunkfs"]
+    volumes: ["splunkfs:/splunkfs"]
+
+  splunk:
+    image: splunk/splunk:${SPLUNK_VERSION:-10.6.2.5}
+    environment:
+      SPLUNK_START_ARGS: --accept-license
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_PASSWORD: ${SPLUNK_PASSWORD}
+      # the indexes: SmartStore ones (one per journal compression) and filesystem ones
+      SPLUNK_DEFAULTS_URL: /e2e/default.yml
+      TZ: UTC
+    volumes:
+      - "./splunk/default.yml:/e2e/default.yml:ro"
+      # the shared filesystem ES reads with splunkfs://
+      - "splunkfs:/splunkfs"
+    depends_on:
+      s3: { condition: service_started }
+      splunkfs-init: { condition: service_completed_successfully }
+    ports: ["127.0.0.1::8088", "127.0.0.1::8089"]
+
+volumes:
+  splunkfs:
