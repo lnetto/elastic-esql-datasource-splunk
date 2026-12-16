@@ -27,7 +27,7 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 ## Install
 
-Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases up to `maxEsVersion` are added automatically within a day.
+Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases up to `maxEsVersion` are added by `scripts/release.sh`.
 
 ### Self-managed
 
@@ -223,7 +223,7 @@ A plugin zip installs only on the exact Elasticsearch version it was built for. 
 
 ### Releases
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs daily and on pushes to `main`. It builds every Elasticsearch release from `minEsVersion` (in `plugin/gradle.properties`) onward that the `v<pluginVersion>` release has no zip for yet, and uploads the zips. To ship a code change, bump `pluginVersion`: the next run creates the new release and builds it for every supported version.
+[`scripts/release.sh`](scripts/release.sh) publishes from your machine; there is no CI. It builds every Elasticsearch release from `minEsVersion` (in `plugin/gradle.properties`) onward that the `v<pluginVersion>` release has no zip for yet, tests them with `e2e/run.sh` when there is one, and uploads them. To ship a code change, bump `pluginVersion`, push, and run it: it creates the new release and builds it for every supported version.
 
 ## Interoperability and your data
 
