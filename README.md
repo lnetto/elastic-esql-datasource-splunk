@@ -22,14 +22,14 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 ## Install
 
-Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases are added by `scripts/release.sh`.
+Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.3.0-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases are added by `scripts/release.sh`.
 
 ### Self-managed
 
 On **every** node:
 
 ```bash
-bin/elasticsearch-plugin install file:///path/to/esql-datasource-splunk-0.2.6-es9.5.4.zip
+bin/elasticsearch-plugin install file:///path/to/esql-datasource-splunk-0.3.0-es9.5.4.zip
 ```
 
 Then add to `elasticsearch.yml`:
@@ -108,7 +108,7 @@ Or open **Discover** in ES|QL mode and run `FROM splunk_smartstore | LIMIT 100`.
 
 ### Upgrading from 0.2.x?
 
-0.3.0 reads datasets through Elasticsearch's file source instead of as a connector: from 9.5.6, Elasticsearch only reads `FROM <dataset>` that way ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)). Datasets created for 0.2.x no longer read. Re-run each dataset's `PUT` with `/**` added to the end of its `resource`:
+0.3.0 reads datasets through Elasticsearch's file source instead of as a connector: from 9.5.6, Elasticsearch only reads `FROM <dataset>` that way ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)). Datasets created for 0.2.x no longer read: queries fail with `No handler found for source at path [splunks3://…]` (or `splunkfs://…`). Re-run each dataset's `PUT` with `/**` added to the end of its `resource`:
 
 ```
 PUT /_query/dataset/splunk_smartstore
