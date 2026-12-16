@@ -14,13 +14,16 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 import javax.crypto.Mac;
@@ -73,9 +76,19 @@ final class S3BucketStore implements BucketStore {
         this.secretKey = secretKey;
         this.sessionToken = sessionToken;
         this.requestTimeout = requestTimeout;
+        this.client = CLIENTS.computeIfAbsent(connectTimeout, S3BucketStore::newClient);
+    }
+
+    /**
+     * One client per connect timeout, shared by every store: a query opens a store per bucket it reads, and a JDK
+     * client holds a selector thread until it is collected.
+     */
+    private static final Map<Duration, HttpClient> CLIENTS = new ConcurrentHashMap<>();
+
+    private static HttpClient newClient(Duration connectTimeout) {
         // HTTP/1.1: the JDK client otherwise attempts an h2c upgrade on plaintext connections,
         // which MinIO and some proxies mishandle.
-        this.client = HttpClient.newBuilder()
+        return HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(connectTimeout)
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -83,8 +96,19 @@ final class S3BucketStore implements BucketStore {
     }
 
     @Override
-    public void list(Consumer<Entry> sink) throws IOException {
+    public boolean list(Consumer<Entry> sink) throws IOException {
+        return list(sink, null);
+    }
+
+    @Override
+    public boolean listDir(Consumer<Entry> sink) throws IOException {
+        return list(sink, "/");
+    }
+
+    /** ListObjectsV2 under the prefix (one level with a delimiter); true when the prefix holds any object at all. */
+    private boolean list(Consumer<Entry> sink, String delimiter) throws IOException {
         String token = null;
+        boolean[] any = new boolean[1];
         do {
             Map<String, String> query = new TreeMap<>();
             query.put("list-type", "2");
@@ -92,17 +116,21 @@ final class S3BucketStore implements BucketStore {
             if (prefix.isEmpty() == false) {
                 query.put("prefix", prefix);
             }
+            if (delimiter != null) {
+                query.put("delimiter", delimiter);
+            }
             if (token != null) {
                 query.put("continuation-token", token);
             }
-            try (InputStream body = send("", query)) {
-                token = parseListPage(body, sink);
+            try (InputStream body = send("", query, -1)) {
+                token = parseListPage(body, sink, delimiter == null, any);
             }
         } while (token != null);
+        return any[0];
     }
 
     /** Emits the page's entries; returns the continuation token or null on the last page. */
-    private String parseListPage(InputStream body, Consumer<Entry> sink) throws IOException {
+    private String parseListPage(InputStream body, Consumer<Entry> sink, boolean onlyInteresting, boolean[] any) throws IOException {
         XMLInputFactory factory = XMLInputFactory.newFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -112,6 +140,7 @@ final class S3BucketStore implements BucketStore {
             XMLStreamReader r = factory.createXMLStreamReader(body);
             String key = null;
             long size = -1;
+            long modified = 0;
             while (r.hasNext()) {
                 int ev = r.next();
                 if (ev == XMLStreamConstants.START_ELEMENT) {
@@ -120,19 +149,23 @@ final class S3BucketStore implements BucketStore {
                         case "Contents" -> {
                             key = null;
                             size = -1;
+                            modified = 0;
                         }
                         case "Key" -> key = r.getElementText();
                         case "Size" -> size = Long.parseLong(r.getElementText().trim());
+                        case "LastModified" -> modified = lastModified(r.getElementText());
                         case "NextContinuationToken" -> next = r.getElementText();
                         case "IsTruncated" -> truncated = Boolean.parseBoolean(r.getElementText().trim());
+                        case "CommonPrefixes" -> any[0] = true;
                         default -> {
                         }
                     }
                 } else if (ev == XMLStreamConstants.END_ELEMENT) {
                     if (r.getLocalName().equals("Contents") && key != null && key.startsWith(prefix)) {
+                        any[0] = true;
                         String rel = key.substring(prefix.length());
-                        if (BucketStore.interesting(rel)) {
-                            sink.accept(new Entry(rel, size));
+                        if (rel.isEmpty() == false && (onlyInteresting == false || BucketStore.interesting(rel))) {
+                            sink.accept(new Entry(rel, size, modified));
                         }
                     }
                 }
@@ -144,12 +177,26 @@ final class S3BucketStore implements BucketStore {
         return truncated ? next : null;
     }
 
-    @Override
-    public InputStream open(String key) throws IOException {
-        return send(prefix + key, Map.of());
+    private static long lastModified(String iso) {
+        try {
+            return Instant.parse(iso.trim()).toEpochMilli();
+        } catch (DateTimeParseException e) {
+            return 0;
+        }
     }
 
-    private InputStream send(String objectKey, Map<String, String> query) throws IOException {
+    @Override
+    public InputStream open(String key) throws IOException {
+        return send(prefix + key, Map.of(), -1);
+    }
+
+    @Override
+    public InputStream open(String key, long position) throws IOException {
+        return send(prefix + key, Map.of(), position);
+    }
+
+    /** GET; a {@code position} of 0 or more asks for the object from that byte on (an unsigned Range header). */
+    private InputStream send(String objectKey, Map<String, String> query, long position) throws IOException {
         String canonicalPath = (pathStyle ? "/" + uriEncode(bucket, false) : "") + "/" + uriEncode(objectKey, false);
         String host = pathStyle ? endpoint.getHost() : bucket + "." + endpoint.getHost();
         if (endpoint.getPort() > 0) {
@@ -167,6 +214,9 @@ final class S3BucketStore implements BucketStore {
         if (accessKey != null && accessKey.isEmpty() == false) {
             sign(req, host, canonicalPath, qs.toString());
         }
+        if (position > 0) {
+            req.header("Range", "bytes=" + position + "-");
+        }
         HttpResponse<InputStream> response;
         try {
             response = client.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -174,14 +224,34 @@ final class S3BucketStore implements BucketStore {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted calling " + describe(), e);
         }
-        if (response.statusCode() != 200) {
+        int status = response.statusCode();
+        if (status != 200 && (status != 206 || position <= 0)) {
             String error;
             try (InputStream err = response.body()) {
                 error = new String(err.readNBytes(2048), StandardCharsets.UTF_8);
             }
-            throw new IOException("S3 GET [" + (objectKey.isEmpty() ? bucket : objectKey) + "] returned HTTP " + response.statusCode() + ": " + error);
+            throw new BucketStore.StoreException(
+                status,
+                "S3 GET [" + (objectKey.isEmpty() ? bucket : objectKey) + "] returned HTTP " + status + ": " + s3Error(error)
+            );
         }
         return response.body();
+    }
+
+    /** The code and message of an S3 error document ("AccessDenied: Access Denied."), or the raw body when it isn't one. */
+    static String s3Error(String body) {
+        String code = between(body, "<Code>", "</Code>");
+        String message = between(body, "<Message>", "</Message>");
+        if (code == null) {
+            return body.isBlank() ? "(no body)" : body.strip();
+        }
+        return message == null ? code : code + ": " + message;
+    }
+
+    private static String between(String s, String open, String close) {
+        int a = s.indexOf(open);
+        int b = a < 0 ? -1 : s.indexOf(close, a + open.length());
+        return b < 0 ? null : s.substring(a + open.length(), b);
     }
 
     private void sign(HttpRequest.Builder req, String host, String canonicalPath, String canonicalQuery) throws IOException {
@@ -270,12 +340,6 @@ final class S3BucketStore implements BucketStore {
 
     @Override
     public void close() {
-        if (client instanceof AutoCloseable ac) {
-            try {
-                ac.close();
-            } catch (Exception e) {
-                // best effort
-            }
-        }
+        // the client is shared (CLIENTS)
     }
 }

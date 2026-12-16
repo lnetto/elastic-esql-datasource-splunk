@@ -16,12 +16,12 @@ interface CompatStorageObject extends StorageObject {
 
     @Override
     default StorageIdentity storageIdentity() {
-        // Responses change on every call, so never share cached state.
+        // Nothing to share between reads: a journal is read once per query, start to end.
         return StorageIdentity.unique();
     }
 
     @Override
     default void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
-        // No byte reads, so no I/O counters to publish.
+        // Journals are read through the plugin's own S3/filesystem client, which publishes no I/O counters.
     }
 }

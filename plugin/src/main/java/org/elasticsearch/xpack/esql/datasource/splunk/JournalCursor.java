@@ -10,23 +10,27 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.datasources.spi.ResultCursor;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 
 /**
- * Decodes buckets one after another into ES|QL {@link Page}s. Only the requested columns are
- * materialised; indexed fields are only decoded when one is projected. Stops at the row limit.
+ * Decodes one bucket's journal into ES|QL {@link Page}s. Only the requested columns are materialised; indexed
+ * fields are only decoded when one is projected. Stops at the row limit.
+ *
+ * <p>Every column comes out in the type the query was planned with: a column this plugin doesn't produce, or one
+ * planned with another type than it has, is all null.
  */
-final class BucketResultCursor implements ResultCursor {
+final class JournalCursor implements CloseableIterator<Page> {
 
     static final int DEFAULT_BATCH = 1000;
     /** Flush a page early once this much _raw has accumulated, so huge events don't blow the breaker. */
@@ -43,33 +47,45 @@ final class BucketResultCursor implements ResultCursor {
         SOURCETYPE,
         RAW,
         BUCKET,
-        FIELD
+        FIELD,
+        /** Not produced here (or planned with another type): nulls of the planned type. */
+        NULL
     }
 
-    private final BucketStore store;
-    private final Iterator<BucketDiscovery.BucketRef> buckets;
     private final BlockFactory blockFactory;
     private final int batchSize;
     private final long rowLimit;
     private final long earliestMs;
     private final long latestMs;
     private final Kind[] kinds;
+    private final DataType[] types;
     private final byte[][] fieldKeys;
     private final boolean decodeFields;
 
     private final JournalDecoder.Event event = new JournalDecoder.Event();
+    private final JournalOpener opener;
+    private final StoragePath path;
     private JournalDecoder decoder;
-    private BucketDiscovery.BucketRef current;
-    private BytesRef currentIndex;
-    private BytesRef currentBucket;
+    private final BytesRef currentIndex;
+    private final BytesRef currentBucket;
     private long emitted;
     private Page pending;
     private boolean exhausted;
-    private volatile boolean cancelled;
 
-    BucketResultCursor(
-        BucketStore store,
-        List<BucketDiscovery.BucketRef> buckets,
+    /** Opens the bucket's decoder on first use, so a query that reads no row (LIMIT 0) never fetches the journal. */
+    @FunctionalInterface
+    interface JournalOpener {
+        JournalDecoder open(boolean decodeFields) throws IOException;
+    }
+
+    /**
+     * @param path the journal, for error messages
+     */
+    JournalCursor(
+        JournalOpener opener,
+        StoragePath path,
+        String index,
+        String bucketId,
         List<Attribute> attributes,
         BlockFactory blockFactory,
         int batchSize,
@@ -78,18 +94,22 @@ final class BucketResultCursor implements ResultCursor {
         long latestSeconds,
         String timestampField
     ) {
-        this.store = store;
-        this.buckets = buckets.iterator();
+        this.opener = opener;
+        this.path = path;
+        this.currentIndex = new BytesRef(index);
+        this.currentBucket = new BytesRef(bucketId);
         this.blockFactory = blockFactory;
         this.batchSize = batchSize > 0 ? batchSize : DEFAULT_BATCH;
         this.rowLimit = rowLimit < 0 ? Long.MAX_VALUE : rowLimit;
         this.earliestMs = earliestSeconds == BucketDiscovery.UNKNOWN ? Long.MIN_VALUE : earliestSeconds * 1000L;
         this.latestMs = latestSeconds == BucketDiscovery.UNKNOWN ? Long.MAX_VALUE : latestSeconds * 1000L + 999L;
         this.kinds = new Kind[attributes.size()];
+        this.types = new DataType[attributes.size()];
         this.fieldKeys = new byte[attributes.size()][];
         boolean anyField = false;
         for (int i = 0; i < attributes.size(); i++) {
             String name = attributes.get(i).name();
+            types[i] = attributes.get(i).dataType();
             kinds[i] = switch (name) {
                 case SplunkSchema.TIMESTAMP -> timestampKind(timestampField);
                 case SplunkSchema.MESSAGE -> Kind.RAW;
@@ -101,8 +121,11 @@ final class BucketResultCursor implements ResultCursor {
                 case SplunkSchema.TIME -> Kind.TIME;
                 case SplunkSchema.INDEX_TIME -> Kind.INDEXTIME;
                 case SplunkSchema.BUCKET -> Kind.BUCKET;
-                default -> Kind.FIELD;
+                default -> name.startsWith(SplunkSchema.FIELDS_PREFIX) ? Kind.FIELD : Kind.NULL;
             };
+            if (kinds[i] != Kind.NULL && naturalType(kinds[i]) != types[i]) {
+                kinds[i] = Kind.NULL;               // never a block of another type than planned
+            }
             if (kinds[i] == Kind.FIELD) {
                 String key = name.startsWith(SplunkSchema.FIELDS_PREFIX) ? name.substring(SplunkSchema.FIELDS_PREFIX.length()) : name;
                 fieldKeys[i] = key.getBytes(StandardCharsets.UTF_8);
@@ -113,6 +136,13 @@ final class BucketResultCursor implements ResultCursor {
             }
         }
         this.decodeFields = anyField;
+    }
+
+    private static DataType naturalType(Kind kind) {
+        return switch (kind) {
+            case TIME, INDEXTIME, FIELD_TIME -> DataType.DATETIME;
+            default -> DataType.KEYWORD;
+        };
     }
 
     @Override
@@ -139,17 +169,19 @@ final class BucketResultCursor implements ResultCursor {
 
     /** Builds the next page, or returns null when there are no more rows. */
     private Page fill() {
-        if (emitted >= rowLimit || cancelled) {
+        if (emitted >= rowLimit) {
             return null;
         }
         Block.Builder[] builders = new Block.Builder[kinds.length];
         boolean success = false;
         try {
             for (int i = 0; i < kinds.length; i++) {
-                builders[i] = switch (kinds[i]) {
-                    case TIME, INDEXTIME, FIELD_TIME -> blockFactory.newLongBlockBuilder(batchSize);
-                    default -> blockFactory.newBytesRefBlockBuilder(batchSize);
-                };
+                builders[i] = kinds[i] == Kind.NULL
+                    ? PlannerUtils.toElementType(types[i]).newBlockBuilder(batchSize, blockFactory)
+                    : switch (kinds[i]) {
+                        case TIME, INDEXTIME, FIELD_TIME -> blockFactory.newLongBlockBuilder(batchSize);
+                        default -> blockFactory.newBytesRefBlockBuilder(batchSize);
+                    };
             }
             int rows = 0;
             long rawBytes = 0;
@@ -177,6 +209,7 @@ final class BucketResultCursor implements ResultCursor {
                         case RAW -> ((BytesRefBlock.Builder) builders[i]).appendBytesRef(ref(scratch, e.raw, e.rawLength));
                         case BUCKET -> ((BytesRefBlock.Builder) builders[i]).appendBytesRef(currentBucket);
                         case FIELD -> appendField((BytesRefBlock.Builder) builders[i], fieldKeys[i], e.fields, scratch);
+                        case NULL -> builders[i].appendNull();
                     }
                 }
                 rows++;
@@ -259,49 +292,28 @@ final class BucketResultCursor implements ResultCursor {
         }
     }
 
-    /** Advances to the next in-window event across buckets. */
+    /** Advances to the next in-window event. */
     private boolean nextEvent() {
-        while (cancelled == false) {
-            if (decoder == null && openNextBucket() == false) {
-                return false;
-            }
-            try {
-                if (decoder.next(event)) {
-                    if (event.timeMillis >= earliestMs && event.timeMillis <= latestMs) {
-                        return true;
-                    }
-                    continue;
+        try {
+            if (decoder == null) {
+                if (exhausted) {
+                    return false;
                 }
-            } catch (IOException e) {
-                throw new UncheckedIOException(
-                    "failed decoding Splunk bucket [" + current.index() + "/" + current.bucketId() + "] from " + store.describe()
-                        + " at journal offset " + decoder.position() + ": " + e.getMessage(),
-                    e
-                );
+                decoder = opener.open(decodeFields);
             }
-            closeDecoder();
+            while (decoder.next(event)) {
+                if (event.timeMillis >= earliestMs && event.timeMillis <= latestMs) {
+                    return true;
+                }
+            }
+        } catch (IOException e) {
+            long at = decoder == null ? 0 : decoder.position();
+            if (e instanceof BucketStore.StoreException se) {
+                throw CompatErrors.storage(path, se.status(), "Failed to read Splunk journal [" + path + "]: " + e.getMessage());
+            }
+            throw CompatErrors.malformed(path, "Splunk journal [" + path + "] does not decode at offset " + at + ": " + e.getMessage());
         }
         return false;
-    }
-
-    private boolean openNextBucket() {
-        do {
-            if (buckets.hasNext() == false) {
-                return false;
-            }
-            current = buckets.next();
-        } while (current.journalKeys().isEmpty());          // the "everything pruned" placeholder split
-        currentIndex = new BytesRef(current.index());
-        currentBucket = new BytesRef(current.bucketId());
-        try {
-            decoder = new JournalDecoder(JournalStreams.open(store::open, current.journalKeys()), decodeFields);
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                "failed opening Splunk bucket [" + current.index() + "/" + current.bucketId() + "] from " + store.describe(),
-                e
-            );
-        }
-        return true;
     }
 
     private void closeDecoder() {
@@ -313,11 +325,6 @@ final class BucketResultCursor implements ResultCursor {
             }
             decoder = null;
         }
-    }
-
-    @Override
-    public void cancel() {
-        cancelled = true;
     }
 
     @Override

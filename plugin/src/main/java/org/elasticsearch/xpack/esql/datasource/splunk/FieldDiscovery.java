@@ -4,6 +4,9 @@
 
 package org.elasticsearch.xpack.esql.datasource.splunk;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +25,8 @@ import java.util.TreeSet;
  * name that only appears outside the sample can still be added with the {@code fields} setting.
  */
 final class FieldDiscovery {
+
+    private static final Logger LOGGER = LogManager.getLogger(FieldDiscovery.class);
 
     static final int MAX_INDEXES = 32;
     static final int BUCKETS_PER_INDEX = 8;
@@ -55,7 +60,21 @@ final class FieldDiscovery {
         return names;
     }
 
+    /**
+     * A bucket that can't be read is a storage problem and fails the query; one that can't be decoded only loses its
+     * field names here, so that a query whose filter skips it still runs. Reading it fails the query with the details.
+     */
     private static void sampleBucket(BucketStore store, BucketDiscovery.BucketRef b, Set<String> names) throws IOException {
+        try {
+            decodeNames(store, b, names);
+        } catch (BucketStore.StoreException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            LOGGER.warn("skipping Splunk bucket [{}] while sampling field names: {}", b.journalDir(), e.toString());
+        }
+    }
+
+    private static void decodeNames(BucketStore store, BucketDiscovery.BucketRef b, Set<String> names) throws IOException {
         try (InputStream in = JournalStreams.open(store::open, b.journalKeys()); JournalDecoder d = new JournalDecoder(in, true)) {
             JournalDecoder.Event e = new JournalDecoder.Event();
             int lastNew = 0;

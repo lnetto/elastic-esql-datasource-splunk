@@ -16,12 +16,48 @@ import java.util.function.Consumer;
  */
 interface BucketStore extends Closeable {
 
-    record Entry(String key, long size) {}
+    record Entry(String key, long size, long lastModifiedMillis) {
+        Entry(String key, long size) {
+            this(key, size, 0L);
+        }
+    }
 
-    /** Stream every object under the root that bucket discovery may care about. */
-    void list(Consumer<Entry> sink) throws IOException;
+    /**
+     * Stream every object under the root that bucket discovery may care about.
+     *
+     * @return whether the root exists: a directory, or a prefix holding any object at all
+     */
+    boolean list(Consumer<Entry> sink) throws IOException;
+
+    /**
+     * Stream every object directly in the root, not below a subdirectory of it, whatever its name.
+     *
+     * @return whether the root exists (as for {@link #list})
+     */
+    boolean listDir(Consumer<Entry> sink) throws IOException;
 
     InputStream open(String key) throws IOException;
+
+    /** The object from byte {@code position} on. */
+    default InputStream open(String key, long position) throws IOException {
+        InputStream in = open(key);
+        in.skipNBytes(position);
+        return in;
+    }
+
+    /** A store answered with an error status: S3's HTTP status, or 404 for a missing file or directory. */
+    final class StoreException extends IOException {
+        private final int status;
+
+        StoreException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+
+        int status() {
+            return status;
+        }
+    }
 
     /** Human-readable root, for error messages. */
     String describe();

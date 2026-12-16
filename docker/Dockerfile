@@ -1,4 +1,4 @@
-# Elasticsearch with the Splunk bucket connector baked in.
+# Elasticsearch with the Splunk bucket plugin baked in.
 #   docker build -f docker/Dockerfile -t elasticsearch-esql-splunk:9.5.4 .
 ARG STACK_VERSION=9.5.4
 FROM docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}

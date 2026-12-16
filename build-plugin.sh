@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the plugin zip in a JDK 21 Gradle container (only Docker needed); it lands in dist/.
+# Build + test the plugin in a JDK 21 Gradle container (only Docker needed); the zip lands in dist/.
 # Target another Elasticsearch version with: ES_VERSION=9.5.5 ./build-plugin.sh
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,7 +14,7 @@ docker volume create esql-splunk-gradle-cache >/dev/null
 docker run --rm -v esql-splunk-gradle-cache:/cache --entrypoint chown gradle:8-jdk21 "$(id -u):$(id -g)" /cache
 docker run --rm -u "$(id -u):$(id -g)" -e GRADLE_USER_HOME=/cache \
   -v "$PWD":/work -v esql-splunk-gradle-cache:/cache -w /work/plugin \
-  gradle:8-jdk21 gradle --no-daemon -q bundlePlugin
-mkdir -p dist
+  gradle:8-jdk21 gradle --no-daemon -q "${@:-test}" bundlePlugin
+mkdir -p dist && rm -f dist/*.zip
 cp plugin/build/distributions/*.zip dist/
 ls -l dist/*.zip

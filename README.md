@@ -1,6 +1,6 @@
 # elastic-esql-datasource-splunk
 
-An **ES|QL Data Federation** connector for Elasticsearch that queries **Splunk buckets where they already are**: SmartStore remote volumes and frozen archives on Amazon S3, S3-compatible storage, or a shared filesystem such as NFS. There's no thawing, no re-indexing, and Splunk doesn't need to be running.
+An **ES|QL Data Federation** plugin for Elasticsearch that queries **Splunk buckets where they already are**: SmartStore remote volumes and frozen archives on Amazon S3, S3-compatible storage, or a shared filesystem such as NFS. There's no thawing, no re-indexing, and Splunk doesn't need to be running.
 
 ```esql
 FROM splunk_archive
@@ -12,14 +12,9 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 > **Status: experimental.** ES|QL Data Federation is itself experimental in Elasticsearch 9.5, and this plugin builds on its internal SPI. Each plugin zip works with exactly one Elasticsearch version. This is a community project, not an official Elastic product.
 
-> **Elasticsearch 9.5.4 and 9.5.5 only, for now.** From 9.5.6 Elasticsearch refuses connector plugins like this one
-> for `FROM <dataset>` queries ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)):
-> they install, but every query fails with `cannot be read through non-file source type`. The 9.5.6+ zips have been
-> withdrawn from the releases. Support for newer versions needs a redesign, which is in progress.
-
 ## Requirements
 
-- **Elasticsearch 9.5.4 or 9.5.5**, self-managed, Docker or Elastic Cloud Hosted. Serverless doesn't support plugins. For a version without a release zip, [build from source](#build-from-source).
+- **Elasticsearch 9.5.4 or later** (tested on 9.5.4 to 9.6.0), self-managed, Docker or Elastic Cloud Hosted. Serverless doesn't support plugins. For a version without a release zip, [build from source](#build-from-source).
 - A license that includes ES|QL Data Federation (Enterprise, or a trial).
 - Read access to the Splunk buckets from every Elasticsearch node, either:
   - in an S3 bucket (AWS or S3-compatible), or
@@ -27,7 +22,7 @@ The plugin reads each bucket's `rawdata/journal` (gzip, zstd or lz4) and decodes
 
 ## Install
 
-Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases up to `maxEsVersion` are added by `scripts/release.sh`.
+Download the plugin from [Releases](../../releases/latest). Each release has one zip per Elasticsearch version, such as `esql-datasource-splunk-0.2.6-es9.5.4.zip`; pick the one that matches your version exactly. Zips for new Elasticsearch releases are added by `scripts/release.sh`.
 
 ### Self-managed
 
@@ -77,26 +72,28 @@ PUT /_query/data_source/splunk
 { "type": "splunk", "settings": { "region": "us-east-1" } }
 ```
 
-Then add one or more **datasets**, each pointing at a bucket tree:
+Then add one or more **datasets**, each pointing at a bucket tree. A resource always ends in `/**`, meaning every bucket below that path:
 
 ```
-# SmartStore remote volume: the whole volume, or one index (…/volume/firewall)
+# SmartStore remote volume: the whole volume, or one index (…/volume/firewall/**)
 PUT /_query/dataset/splunk_smartstore
 { "data_source": "splunk",
-  "resource": "splunks3://my-smartstore-bucket/volume",
+  "resource": "splunks3://my-smartstore-bucket/volume/**",
   "settings": { "access_key": "…", "secret_key": "…" } }
 
 # Frozen archive on S3
 PUT /_query/dataset/splunk_frozen
 { "data_source": "splunk",
-  "resource": "splunks3://my-archive-bucket/frozen",
+  "resource": "splunks3://my-archive-bucket/frozen/**",
   "settings": { "access_key": "…", "secret_key": "…" } }
 
 # Frozen archive on a shared filesystem (NFS), self-managed or Docker only
 PUT /_query/dataset/splunk_frozen_nfs
 { "data_source": "splunk",
-  "resource": "splunkfs:///mnt/splunk-frozen" }
+  "resource": "splunkfs:///mnt/splunk-frozen/**" }
 ```
+
+The plugin adds two settings of its own to each dataset: `format: splunk` and `bucket_root` (the resource without `/**`). `GET /_query/dataset/<name>` shows them; leave them as they are.
 
 Now query them:
 
@@ -107,7 +104,26 @@ POST /_query?format=txt
 
 Or open **Discover** in ES|QL mode and run `FROM splunk_smartstore | LIMIT 100`.
 
-**Credentials:** put S3 credentials on the **dataset**, not the data source, because on 9.5.4 connectors receive data-source secrets still encrypted. Use a read-only IAM user scoped to the bucket: `GET /_query/dataset/<name>` shows the keys to anyone allowed to call it.
+**Credentials:** put S3 credentials on the **dataset**, not the data source, because some Elasticsearch versions hand plugins data-source secrets still encrypted. Use a read-only IAM user scoped to the bucket: `GET /_query/dataset/<name>` shows the keys to anyone allowed to call it.
+
+### Upgrading from 0.2.x?
+
+0.3.0 reads datasets through Elasticsearch's file source instead of as a connector: from 9.5.6, Elasticsearch only reads `FROM <dataset>` that way ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)). Datasets created for 0.2.x no longer read. Re-run each dataset's `PUT` with `/**` added to the end of its `resource`:
+
+```
+PUT /_query/dataset/splunk_smartstore
+{ "data_source": "splunk",
+  "resource": "splunks3://my-smartstore-bucket/volume/**",
+  "settings": { "access_key": "…", "secret_key": "…" } }
+```
+
+Settings, columns and data source stay the same. What else changed:
+
+- **Row order.** Without a `SORT`, rows came newest bucket first; they now come in no particular order. Add `| SORT @timestamp DESC` where order matters.
+- **`format`.** A dataset's `format` can only be `splunk`, `auto` or empty; the plugin sets it to `splunk`.
+- **An empty SmartStore index** fails with `No Splunk buckets (rawdata/journal*) found at [...]`, as a wrong path does: Splunk uploads nothing for an index without buckets, so on S3 the two look the same. An empty directory on `splunkfs://` still returns no rows.
+- **Errors** come back as `external_client_exception`. On 9.6.0 and later they also carry a condition such as `access_denied`, `object_not_found` or `malformed_data`.
+- **A bucket whose journal doesn't decode** fails the query that reads it with `Splunk journal [...] does not decode at offset N: ...`. Field sampling now skips it instead of failing every query, so a query whose time filter excludes that bucket still runs.
 
 ### Buckets on a shared filesystem (NFS)
 
@@ -135,11 +151,13 @@ Typical errors:
 
 - `Failed to list Splunk buckets at [splunkfs:///…]: bucket root […] is not a directory`: the path isn't mounted, or is mistyped, on the node that planned the query.
 - `Failed to list Splunk buckets at [splunkfs:///…]: …` with a permission or entitlement message: the directory isn't readable by `elasticsearch`, or isn't under `path.repo`.
-- `No Splunk buckets (rawdata/journal*) found at [splunkfs:///…]`: the directory is readable but no bucket under it has a journal.
+- An empty result: the directory is readable but no bucket under it has a journal.
 
 The S3 settings (`region`, `endpoint`, `access_key` and so on) don't apply to `splunkfs://`; every other setting does.
 
-**Adding datasets in Kibana's UI:** you can add datasets there once the data source exists. Set **format** to **auto** or leave it empty. An explicit file format such as `parquet` or `csv` can route the dataset to Elasticsearch's built-in file reader instead.
+**Adding datasets in Kibana's UI:** you can add datasets there once the data source exists. End the resource with `/**`, and set **format** to **auto** or leave it empty; other formats such as `parquet` or `csv` are refused.
+
+On S3, typical errors are `No Splunk buckets (rawdata/journal*) found at [splunks3://…]` (nothing under that prefix: a typo, or an empty SmartStore index), `S3 GET […] returned HTTP 403: SignatureDoesNotMatch` or `InvalidAccessKeyId` (wrong credentials), and `HTTP 404: NoSuchBucket`.
 
 ## Settings
 
@@ -151,7 +169,7 @@ Each setting can go on the data source or on the dataset. A dataset setting wins
 | `endpoint` | S3-compatible endpoint (MinIO, SeaweedFS…). Default: AWS. |
 | `path_style` | Path-style S3 URLs. Default `true` when `endpoint` is set. |
 | `access_key`, `secret_key`, `session_token` | Static S3 credentials. Omit them for a public bucket. |
-| `earliest`, `latest` | Epoch seconds or ISO-8601. Buckets outside the range are skipped. |
+| `earliest`, `latest` | Epoch seconds or ISO-8601. Buckets outside the range are skipped, and so are events outside it. |
 | `index` | Report this index name for every bucket. |
 | `index_pattern` | Regex over the bucket's path; group 1 is the index name. Use it for frozen archives in custom directory trees. |
 | `fields` | `auto` (default) discovers indexed fields by sampling buckets. You can also give `none`, a list such as `user,src_ip`, or `auto,extra_field`. |
@@ -160,11 +178,13 @@ Each setting can go on the data source or on the dataset. A dataset setting wins
 
 ### Where the buckets can live
 
-Discovery walks everything under the dataset's S3 prefix or `splunkfs` directory. Any directory that contains `rawdata/journal*`, SmartStore journal slices, or a loose `journal.gz`/`.zst`/`.lz4` counts as a bucket.
+When a query plans, the plugin lists everything under the dataset's S3 prefix or `splunkfs` directory. Any directory that contains `rawdata/journal*`, SmartStore journal slices, or a loose `journal.gz`/`.zst`/`.lz4` counts as a bucket. Each bucket is then read as one file, `<bucket>/rawdata/journal.splunk` in Elasticsearch's terms, on whichever node the file source sends it to.
 
-- **SmartStore:** the index name comes from the directory before `db/`. Duplicate uploads are resolved with `receipt.json`.
-- **Frozen buckets:** buckets named `db_<newest>_<oldest>_<id>` also give each bucket's time range, so `earliest`/`latest` can skip whole buckets.
+- **SmartStore:** the index name comes from the directory before `db/`. Duplicate uploads are resolved with `receipt.json`, which also gives the bucket's time range.
+- **Frozen buckets:** buckets named `db_<newest>_<oldest>_<id>` also give each bucket's time range.
 - **Replicated copies:** `rb_` copies of a `db_` bucket are read once.
+
+A bucket whose time range is known is skipped without reading its journal when it is outside `earliest`/`latest`, or outside a `WHERE` on `splunk.time` or `@timestamp` (the latter while `timestamp_field` is the default). `WHERE splunk.index == "…"` skips other indexes' buckets the same way.
 
 Example of `index_pattern` for an archive laid out as `<year>/<month>/<index>/<bucket>/`:
 
@@ -208,16 +228,28 @@ FROM splunk_smartstore | WHERE @timestamp >= ?_tstart AND @timestamp <= ?_tend
 ## Limitations
 
 - Read-only; it reads the journal only. Events removed with Splunk's `| delete` still appear, and metrics indexes return nothing, because their data lives in tsidx files.
+- Each dataset resource has to be a bucket tree ending in `/**`. A single bucket or journal can't be a dataset on its own; point at its parent directory, and use `earliest`/`latest` or `index_pattern` to narrow it down.
 - Frozen buckets that a custom coldToFrozenScript packed into .tar, .tar.gz or .zip files are skipped. Splunk's default frozen format (a plain bucket directory) and its compressed journals (gzip, zstd, lz4) are fully supported.
 
 ## Build from source
 
-You only need Docker. The script pulls the matching Elasticsearch image to compile against, and builds in a JDK 21 Gradle container:
+You only need Docker. The script pulls the matching Elasticsearch image to compile against, and builds and unit-tests in a JDK 21 Gradle container:
 
 ```bash
 ./build-plugin.sh                       # Elasticsearch 9.5.4 → dist/
-ES_VERSION=9.5.5 ./build-plugin.sh      # another version
+ES_VERSION=9.6.0 ./build-plugin.sh      # another version
 ```
+
+### End-to-end tests
+
+[`e2e/run.sh`](e2e/run.sh) tests the plugin in a real Elasticsearch against buckets a real Splunk wrote. It starts Splunk Enterprise (`splunk/splunk`), which indexes generated events into SmartStore indexes on a local S3 server (SeaweedFS), one per journal compression (gzip, zstd, lz4), and into a classic index on a volume Elasticsearch mounts read-only for `splunkfs://`. For each Elasticsearch version it then creates the data source and datasets as above and checks counts, columns, indexed fields, time filters and bucket skipping against Splunk's own search results, plus the errors for empty, missing and corrupt buckets and wrong credentials.
+
+```bash
+e2e/run.sh --local 9.5.4 9.6.0          # zips built from this checkout
+e2e/run.sh                              # the published zips, every release from minEsVersion
+```
+
+It needs Docker, jq and python3 (and gh without `--local`), takes a few minutes for Splunk to start, and writes `e2e/out/summary.md`.
 
 A plugin zip installs only on the exact Elasticsearch version it was built for. Upgrading Elasticsearch means installing the matching zip (or rebuilding), and on Cloud, uploading it as a new extension.
 

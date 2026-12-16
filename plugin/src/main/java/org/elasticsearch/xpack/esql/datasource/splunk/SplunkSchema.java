@@ -85,6 +85,11 @@ final class SplunkSchema {
         return source.length >= 3 && Character.isLetter(source[0]) && source[1] == ':' && source[2] == '\\';
     }
 
+    /** A nullable keyword column. */
+    static Attribute keyword(String name) {
+        return attr(name, DataType.KEYWORD, Nullability.TRUE);
+    }
+
     private static Attribute attr(String name, DataType type, Nullability nullability) {
         return new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false);
     }

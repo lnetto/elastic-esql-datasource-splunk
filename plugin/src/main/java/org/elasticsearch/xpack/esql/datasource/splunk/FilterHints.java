@@ -23,28 +23,28 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Bucket pruning from the query's WHERE clause. ES|QL hands split discovery the filters sitting
- * above the source; they are still evaluated on every row afterwards, so this only has to be
- * conservative: understand {@code splunk.time} bounds (and {@code @timestamp} while it is the event time) and {@code splunk.index ==}/{@code IN}, ignore the rest.
- * Inclusive/exclusive bounds are both treated as inclusive (never prunes a bucket it shouldn't).
+ * Bucket pruning from the query's WHERE clause: the filter the format reader is handed
+ * ({@link SplunkFormatReader#filterPushdownSupport}). The filters stay in the plan and are evaluated on every row
+ * afterwards, so this only has to be conservative: understand {@code splunk.time} and {@code @timestamp} bounds and
+ * {@code splunk.index ==}/{@code IN}, ignore the rest. Inclusive/exclusive bounds are both treated as inclusive
+ * (never prunes a bucket it shouldn't).
+ *
+ * <p>{@code @timestamp} bounds are kept apart: they only prune while {@code @timestamp} is the event time (the
+ * default {@code timestamp_field}), which the reader knows and the planner doesn't.
  */
 final class FilterHints {
 
+    /** Bounds on {@code splunk.time}, always the event time. */
     long earliestMs = Long.MIN_VALUE;
     long latestMs = Long.MAX_VALUE;
+    /** Bounds on {@code @timestamp}. */
+    long timestampEarliestMs = Long.MIN_VALUE;
+    long timestampLatestMs = Long.MAX_VALUE;
     /** Allowed index names, or null for "any". */
     Set<String> indexes;
 
-    /** Whether {@code @timestamp} currently is the event time (timestamp_field default); if not, only splunk.time prunes. */
-    private boolean timestampIsEventTime = true;
-
     static FilterHints from(List<Expression> filters) {
-        return from(filters, true);
-    }
-
-    static FilterHints from(List<Expression> filters, boolean timestampIsEventTime) {
         FilterHints h = new FilterHints();
-        h.timestampIsEventTime = timestampIsEventTime;
         if (filters != null) {
             for (Expression f : filters) {
                 h.visit(f);
@@ -58,8 +58,8 @@ final class FilterHints {
             visit(and.left());
             visit(and.right());
         } else if (e instanceof Range r && isTime(r.value())) {
-            lowerTime(r.lower());
-            upperTime(r.upper());
+            lowerTime(r.value(), r.lower());
+            upperTime(r.value(), r.upper());
         } else if (e instanceof In in && isField(in.value(), SplunkSchema.INDEX)) {
             Set<String> names = new HashSet<>();
             for (Expression v : in.list()) {
@@ -84,10 +84,10 @@ final class FilterHints {
             }
             if (isTime(field)) {
                 if (greater || c instanceof Equals) {
-                    lowerTime(value);
+                    lowerTime(field, value);
                 }
                 if (less || c instanceof Equals) {
-                    upperTime(value);
+                    upperTime(field, value);
                 }
             } else if (isField(field, SplunkSchema.INDEX) && c instanceof Equals) {
                 String s = keyword(value);
@@ -98,17 +98,27 @@ final class FilterHints {
         }
     }
 
-    private void lowerTime(Expression v) {
+    private void lowerTime(Expression field, Expression v) {
         Long ms = millis(v);
-        if (ms != null) {
+        if (ms == null) {
+            return;
+        }
+        if (isField(field, SplunkSchema.TIME)) {
             earliestMs = Math.max(earliestMs, ms);
+        } else {
+            timestampEarliestMs = Math.max(timestampEarliestMs, ms);
         }
     }
 
-    private void upperTime(Expression v) {
+    private void upperTime(Expression field, Expression v) {
         Long ms = millis(v);
-        if (ms != null) {
+        if (ms == null) {
+            return;
+        }
+        if (isField(field, SplunkSchema.TIME)) {
             latestMs = Math.min(latestMs, ms);
+        } else {
+            timestampLatestMs = Math.min(timestampLatestMs, ms);
         }
     }
 
@@ -120,24 +130,45 @@ final class FilterHints {
         }
     }
 
-    boolean keeps(BucketDiscovery.BucketRef b) {
-        if (indexes != null && indexes.contains(b.index()) == false) {
-            return false;
+    /** Whether a bucket of this index may hold a matching event. */
+    boolean keepsIndex(String index) {
+        return indexes == null || indexes.contains(index);
+    }
+
+    /**
+     * Whether a bucket whose events lie in {@code [oldest, newest]} (epoch seconds, {@link BucketDiscovery#UNKNOWN}
+     * when not known) may hold a matching event.
+     *
+     * @param timestampIsEventTime whether {@code @timestamp} is the event time, so its bounds apply too
+     */
+    boolean keepsTimeRange(long newest, long oldest, boolean timestampIsEventTime) {
+        long earliest = earliestMs;
+        long latest = latestMs;
+        if (timestampIsEventTime) {
+            earliest = Math.max(earliest, timestampEarliestMs);
+            latest = Math.min(latest, timestampLatestMs);
         }
         // bucket ranges are whole seconds: [oldest, newest + 1s)
-        if (b.newest() != BucketDiscovery.UNKNOWN && earliestMs != Long.MIN_VALUE && (b.newest() + 1) * 1000L <= earliestMs) {
+        if (newest != BucketDiscovery.UNKNOWN && earliest != Long.MIN_VALUE && (newest + 1) * 1000L <= earliest) {
             return false;
         }
-        return b.oldest() == BucketDiscovery.UNKNOWN || latestMs == Long.MAX_VALUE || b.oldest() * 1000L <= latestMs;
+        return oldest == BucketDiscovery.UNKNOWN || latest == Long.MAX_VALUE || oldest * 1000L <= latest;
+    }
+
+    /** Whether there's a time bound at all (worth looking up a bucket's range for). */
+    boolean boundsTime(boolean timestampIsEventTime) {
+        return earliestMs != Long.MIN_VALUE
+            || latestMs != Long.MAX_VALUE
+            || (timestampIsEventTime && (timestampEarliestMs != Long.MIN_VALUE || timestampLatestMs != Long.MAX_VALUE));
     }
 
     boolean prunes() {
-        return indexes != null || earliestMs != Long.MIN_VALUE || latestMs != Long.MAX_VALUE;
+        return indexes != null || boundsTime(true);
     }
 
-    /** Bucket ranges are event-time ranges: only a column holding the event time may prune on them. */
-    private boolean isTime(Expression e) {
-        return isField(e, SplunkSchema.TIME) || (timestampIsEventTime && isField(e, SplunkSchema.TIMESTAMP));
+    /** Bucket ranges are event-time ranges: {@code splunk.time}, and {@code @timestamp} (while it is the event time). */
+    private static boolean isTime(Expression e) {
+        return isField(e, SplunkSchema.TIME) || isField(e, SplunkSchema.TIMESTAMP);
     }
 
     private static boolean isField(Expression e, String name) {
@@ -162,6 +193,16 @@ final class FilterHints {
 
     @Override
     public String toString() {
-        return "FilterHints[time=" + earliestMs + ".." + latestMs + ", indexes=" + indexes + "]";
+        return "FilterHints[splunk.time="
+            + earliestMs
+            + ".."
+            + latestMs
+            + ", @timestamp="
+            + timestampEarliestMs
+            + ".."
+            + timestampLatestMs
+            + ", indexes="
+            + indexes
+            + "]";
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Splunk bucket connector for ES|QL Data Federation — out-of-tree build.
+ * Splunk bucket reader for ES|QL Data Federation — out-of-tree build.
  *
  * ES|QL's datasource SPI isn't published to Maven, so we compile against the jars shipped in
  * the matching Elasticsearch image (scripts/extract-es-jars.sh → es-libs/). Nothing from
@@ -45,11 +45,20 @@ def esLibs = fileTree(dir: 'es-libs', include: [
 
 dependencies {
     compileOnly esLibs
+    testImplementation esLibs
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 tasks.withType(JavaCompile).configureEach {
     options.release = 21
     options.compilerArgs << '-Xlint:all,-processing,-serial,-try,-classfile' << '-Werror'
+}
+
+test {
+    useJUnitPlatform()
+    outputs.upToDateWhen { false }
+    testLogging { events 'failed'; exceptionFormat 'full'; showStandardStreams = true }
 }
 
 def descriptor = tasks.register('pluginDescriptor', Copy) {

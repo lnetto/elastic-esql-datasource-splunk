@@ -15,7 +15,7 @@ interface CompatStorageObject extends StorageObject {
 
     @Override
     default StorageIdentity storageIdentity() {
-        // A bucket tree changes as Splunk freezes/uploads buckets, so never share cached state.
+        // Nothing to share between reads: a journal is read once per query, start to end.
         return StorageIdentity.unique();
     }
 }

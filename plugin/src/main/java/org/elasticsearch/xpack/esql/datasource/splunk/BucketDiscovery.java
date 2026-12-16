@@ -46,7 +46,25 @@ final class BucketDiscovery {
     private BucketDiscovery() {}
 
     /** One logical bucket, ready to decode. */
-    record BucketRef(String index, String bucketId, String dir, List<String> journalKeys, long newest, long oldest, long storedBytes) {
+    record BucketRef(
+        String index,
+        String bucketId,
+        String dir,
+        List<String> journalKeys,
+        long newest,
+        long oldest,
+        long storedBytes,
+        long lastModifiedMillis
+    ) {
+        BucketRef(String index, String bucketId, String dir, List<String> journalKeys, long newest, long oldest, long storedBytes) {
+            this(index, bucketId, dir, journalKeys, newest, oldest, storedBytes, 0L);
+        }
+
+        /** The directory holding the journal: {@code .../rawdata}, or the bucket's own directory for a loose journal. */
+        String journalDir() {
+            return journalKeys.isEmpty() ? dir : parent(journalKeys.get(0));
+        }
+
         boolean overlaps(long earliest, long latest) {
             if (newest != UNKNOWN && earliest != UNKNOWN && newest < earliest) {
                 return false;
@@ -62,11 +80,14 @@ final class BucketDiscovery {
      */
     static List<BucketRef> discover(BucketStore store, String rootName, String indexOverride, long earliest, long latest)
         throws IOException {
-        return discover(store, rootName, indexOverride, null, earliest, latest);
+        return discover(store, rootName, indexOverride, null, earliest, latest).buckets();
     }
 
+    /** The buckets found under a root, and whether the root exists at all (a directory, or a prefix holding objects). */
+    record Listing(List<BucketRef> buckets, boolean rootExists) {}
+
     /** Discovery as configured for a dataset. */
-    static List<BucketRef> discover(BucketStore store, SplunkConfig config) throws IOException {
+    static Listing discover(BucketStore store, SplunkConfig config) throws IOException {
         return discover(store, config.rootName(), config.index(), config.indexPattern(), config.earliest(), config.latest());
     }
 
@@ -74,7 +95,7 @@ final class BucketDiscovery {
      * @param indexPattern regex applied to the bucket's path (relative to the root); group 1 is the
      *                     index. Buckets it doesn't match fall back to the path rules. May be null.
      */
-    static List<BucketRef> discover(
+    static Listing discover(
         BucketStore store,
         String rootName,
         String indexOverride,
@@ -85,7 +106,7 @@ final class BucketDiscovery {
         // bucketDir -> contentDir (bucketDir itself, or a guidSplunk-* copy) -> journal entries
         Map<String, Map<String, List<BucketStore.Entry>>> candidates = new TreeMap<>();
         Map<String, String> receipts = new HashMap<>();
-        store.list(e -> {
+        boolean rootExists = store.list(e -> {
             String key = e.key();
             int slash = key.lastIndexOf('/');
             String name = key.substring(slash + 1);
@@ -121,15 +142,20 @@ final class BucketDiscovery {
             List<BucketStore.Entry> files = copies.get(contentDir);
             List<String> journalKeys = journalKeys(files);
             long stored = 0;
+            long modified = 0;
             for (BucketStore.Entry f : files) {
-                if (journalKeys.contains(f.key()) && f.size() > 0) {
-                    stored += f.size();
+                if (journalKeys.contains(f.key())) {
+                    stored += Math.max(0, f.size());
+                    modified = Math.max(modified, f.lastModifiedMillis());
                 }
             }
 
             long newest = UNKNOWN;
             long oldest = UNKNOWN;
             String identity;
+            if (journalKeys.isEmpty()) {
+                continue;                   // a receipt or slice-less copy only: nothing to read
+            }
             Matcher classic = CLASSIC.matcher(bucketName);
             Matcher smart = SMARTSTORE.matcher(bucketName);
             if (classic.matches()) {
@@ -154,7 +180,7 @@ final class BucketDiscovery {
             }
 
             String index = indexOverride != null ? indexOverride : indexFor(bucketDir, rootName, indexPattern);
-            BucketRef ref = new BucketRef(index, bucketName, bucketDir, journalKeys, newest, oldest, stored);
+            BucketRef ref = new BucketRef(index, bucketName, bucketDir, journalKeys, newest, oldest, stored, modified);
             if (ref.overlaps(earliest, latest) == false) {
                 continue;
             }
@@ -168,7 +194,19 @@ final class BucketDiscovery {
         List<BucketRef> out = new ArrayList<>(byIdentity.values());
         // newest first: LIMIT-style queries see recent data first, and unknown ranges go last
         out.sort(Comparator.comparingLong(BucketRef::newest).reversed().thenComparing(BucketRef::dir));
-        return out;
+        return new Listing(out, rootExists);
+    }
+
+    /** The bucket directory a journal directory belongs to: drops {@code rawdata/} and a SmartStore {@code guidSplunk-*} copy. */
+    static String bucketDirOf(String journalDir) {
+        String contentDir = lastSegment(journalDir).equals("rawdata") ? parent(journalDir) : journalDir;
+        return lastSegment(contentDir).startsWith("guidSplunk") ? parent(contentDir) : contentDir;
+    }
+
+    /** {@code [newest, oldest]} (epoch seconds) from a {@code db_<newest>_<oldest>_<id>} bucket name, or null. */
+    static long[] nameRange(String bucketName) {
+        Matcher m = CLASSIC.matcher(bucketName);
+        return m.matches() ? new long[] { Long.parseLong(m.group(2)), Long.parseLong(m.group(3)) } : null;
     }
 
     /** The stored objects making up the journal: one journal* file, or the numbered slices in numeric order. */

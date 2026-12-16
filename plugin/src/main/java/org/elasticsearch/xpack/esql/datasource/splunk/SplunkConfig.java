@@ -57,29 +57,43 @@ record SplunkConfig(
 
     /** Key under which the resolver nests the parent data source's settings. */
     static final String DATASOURCE_ENVELOPE_KEY = "_datasource";
-    /** Resolved location, carried from resolveMetadata to the data nodes. */
-    static final String LOCATION_KEY = "location";
+    /**
+     * The dataset's bucket root ({@code resource} without its glob), stored on every dataset by the validator: the
+     * format reader on a data node only sees one journal's path, and needs the root for {@code index_pattern} and for
+     * sampling indexed-field names across the whole dataset.
+     */
+    static final String ROOT_KEY = "bucket_root";
 
-    static final Set<String> S3_KEYS = Set.of("endpoint", "region", "path_style", "access_key", "secret_key", "session_token");
-    static final Set<String> READ_KEYS = Set.of(
-        "index",
-        "index_pattern",
-        "timestamp_field",
-        "earliest",
-        "latest",
-        "fields",
-        // Kibana's Data Federation UI always sends a file format; journals need none, so it's ignored
-        "format",
+    static final Set<String> S3_KEYS = Set.of(
+        "endpoint",
+        "region",
+        "path_style",
+        "access_key",
+        "secret_key",
+        "session_token",
         "connect_timeout_ms",
         "request_timeout_ms"
     );
-    /** Every key the connector accepts from the data source, the dataset, or the resolved config. */
-    static final Set<String> CONFIG_KEYS;
+    /** What decides which buckets a dataset has, and the index each one reports. */
+    static final Set<String> LISTING_KEYS = Set.of("index", "index_pattern", "earliest", "latest");
+    static final Set<String> READ_KEYS = Set.of("index", "index_pattern", "timestamp_field", "earliest", "latest", "fields");
+    /** Every key a user may set, on the data source or the dataset. */
+    static final Set<String> USER_KEYS;
+    /** The keys the storage provider reads (the file source's storage config). */
+    static final Set<String> STORAGE_KEYS;
+    /** The keys the format reader reads: it lists and samples buckets for the schema too, so it needs the S3 keys. */
+    static final Set<String> READER_KEYS;
     static {
-        Set<String> all = new LinkedHashSet<>(S3_KEYS);
-        all.addAll(READ_KEYS);
-        all.add(LOCATION_KEY);
-        CONFIG_KEYS = Set.copyOf(all);
+        Set<String> user = new LinkedHashSet<>(S3_KEYS);
+        user.addAll(READ_KEYS);
+        USER_KEYS = Set.copyOf(user);
+        Set<String> storage = new LinkedHashSet<>(S3_KEYS);
+        storage.addAll(LISTING_KEYS);
+        storage.add(ROOT_KEY);
+        STORAGE_KEYS = Set.copyOf(storage);
+        Set<String> reader = new LinkedHashSet<>(USER_KEYS);
+        reader.add(ROOT_KEY);
+        READER_KEYS = Set.copyOf(reader);
     }
 
     /** Internal names for the two built-in timestamps (timestamp_field also accepts their column names). */
@@ -90,9 +104,49 @@ record SplunkConfig(
         return location != null && (location.startsWith(FS_SCHEME + "://") || location.startsWith(S3_SCHEME + "://"));
     }
 
+    /** Characters that make a resource a pattern for Elasticsearch's file source (StoragePath.GLOB_METACHARACTERS). */
+    private static final String GLOB_CHARS = "*?[{";
+
+    /** Whether a resource is a pattern, which the file source lists rather than reads as one object. */
+    static boolean isGlob(String resource) {
+        return firstGlobChar(resource) >= 0;
+    }
+
+    private static int firstGlobChar(String s) {
+        int first = -1;
+        for (int i = 0; i < GLOB_CHARS.length(); i++) {
+            int at = s.indexOf(GLOB_CHARS.charAt(i));
+            if (at >= 0 && (first < 0 || at < first)) {
+                first = at;
+            }
+        }
+        return first;
+    }
+
+    /**
+     * The bucket root of a resource: everything before the directory holding the first glob character, without a
+     * trailing slash ({@code splunks3://b/volume/**} → {@code splunks3://b/volume}). The file source lists the same
+     * prefix. A resource without a glob is its own root.
+     */
+    static String rootOf(String resource) {
+        int glob = firstGlobChar(resource);
+        String root = glob < 0 ? resource : resource.substring(0, Math.max(resource.lastIndexOf('/', glob), 0));
+        while (root.endsWith("/") && root.endsWith(":///") == false && root.endsWith("://") == false) {
+            root = root.substring(0, root.length() - 1);
+        }
+        return root;
+    }
+
+    /**
+     * Keys Elasticsearch adds to every dataset's config itself, without the leading underscore its other framework
+     * keys have: 9.6.0 fills in {@code schema_resolution} (a file-format option) for datasets that don't set it.
+     * Never this plugin's to read, and never reported as unknown.
+     */
+    static final Set<String> FRAMEWORK_KEYS = Set.of("schema_resolution");
+
     /**
      * Effective config: the _datasource envelope flattened underneath dataset/query-level keys
-     * (which win), with _-prefixed internal bookkeeping dropped.
+     * (which win), with _-prefixed internal bookkeeping and {@link #FRAMEWORK_KEYS} dropped.
      */
     static Map<String, Object> effective(Map<String, Object> config) {
         if (config == null || config.isEmpty()) {
@@ -105,17 +159,24 @@ record SplunkConfig(
             }
         }
         for (Map.Entry<String, Object> e : config.entrySet()) {
-            if (e.getKey().startsWith("_") == false) {
+            if (e.getKey().startsWith("_") == false && FRAMEWORK_KEYS.contains(e.getKey()) == false) {
                 out.put(e.getKey(), e.getValue());
             }
         }
         return out;
     }
 
+    /**
+     * The settings for the bucket tree at {@code location}: a bucket root, or a resource whose glob is dropped
+     * ({@link #rootOf}). With a null location, the root the validator stored ({@link #ROOT_KEY}).
+     */
     static SplunkConfig parse(String location, Map<String, Object> rawConfig) {
         Map<String, Object> config = effective(rawConfig);
         if (location == null) {
-            location = str(config, LOCATION_KEY, null);
+            location = str(config, ROOT_KEY, null);
+        }
+        if (location != null) {
+            location = rootOf(location);
         }
         if (handles(location) == false) {
             throw new IllegalArgumentException(
@@ -130,6 +191,9 @@ record SplunkConfig(
                 throw new IllegalArgumentException("splunkfs locations take an absolute path: splunkfs:///path, got [" + location + "]");
             }
             root = uri.getPath();
+            if (root != null && root.length() > 1 && root.endsWith("/")) {
+                root = root.substring(0, root.length() - 1);
+            }
             if (root == null || root.startsWith("/") == false) {
                 throw new IllegalArgumentException("splunkfs location needs an absolute path, got [" + location + "]");
             }
@@ -138,6 +202,9 @@ record SplunkConfig(
                 throw new IllegalArgumentException("splunks3 location needs an S3 bucket: splunks3://bucket/prefix, got [" + location + "]");
             }
             String path = uri.getPath() == null ? "" : uri.getPath();
+            while (path.endsWith("/")) {
+                path = path.substring(0, path.length() - 1);
+            }
             root = uri.getHost() + path;   // "<s3bucket>/<prefix>"
         }
 
@@ -216,20 +283,6 @@ record SplunkConfig(
     String rootName() {
         String r = root.endsWith("/") ? root.substring(0, root.length() - 1) : root;
         return BucketDiscovery.lastSegment(r);
-    }
-
-    /** The config handed from resolveMetadata to split discovery and the data nodes. Secrets pass through untouched. */
-    static Map<String, Object> resolved(String location, Map<String, Object> rawConfig) {
-        Map<String, Object> config = effective(rawConfig);
-        Map<String, Object> out = new HashMap<>();
-        for (String key : CONFIG_KEYS) {
-            Object v = config.get(key);
-            if (v != null) {
-                out.put(key, v);
-            }
-        }
-        out.put(LOCATION_KEY, location);
-        return out;
     }
 
     // Objects.toString: values may be SecureString or numbers; a (String) cast would CCE.
