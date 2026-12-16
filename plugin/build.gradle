@@ -32,7 +32,8 @@ def esVersionAtLeast = { String min ->
     }
     return true
 }
-sourceSets.main.java.srcDir(esVersionAtLeast('9.5.7') ? 'src/compat/es-9.5.7/java' : 'src/compat/es-pre-9.5.7/java')
+def compatSet = esVersionAtLeast('9.6.0') ? 'es-9.6.0' : esVersionAtLeast('9.5.7') ? 'es-9.5.7' : 'es-pre-9.5.7'
+sourceSets.main.java.srcDir("src/compat/${compatSet}/java")
 
 def esLibs = fileTree(dir: 'es-libs', include: [
     'lib/*.jar',

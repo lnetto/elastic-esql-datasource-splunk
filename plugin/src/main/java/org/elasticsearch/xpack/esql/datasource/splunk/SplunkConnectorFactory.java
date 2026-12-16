@@ -137,7 +137,7 @@ final class SplunkConnectorFactory implements ConnectorFactory {
                 // hand out a single split with no journal objects instead, which reads nothing.
                 splits.add(new BucketSplit(new BucketDiscovery.BucketRef("", "", "", List.of(), -1, -1, 0)));
             }
-            return new SplitDiscoveryResult(splits, buckets.size());
+            return CompatSplitDiscovery.result(splits, buckets.size());
         } catch (Exception e) {
             throw new IllegalStateException("Failed Splunk bucket split discovery for [" + config.location() + "]: " + e.getMessage(), e);
         }

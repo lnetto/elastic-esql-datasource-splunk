@@ -20,7 +20,7 @@ import java.util.Locale;
  * read through the {@link SplunkConnector}, not as byte streams; this exists so the resolver can
  * register a FileList entry for the schemes (same role FlightStorageProvider plays for Flight).
  */
-public final class SplunkStorageProvider implements StorageProvider {
+public final class SplunkStorageProvider implements CompatStorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path) {

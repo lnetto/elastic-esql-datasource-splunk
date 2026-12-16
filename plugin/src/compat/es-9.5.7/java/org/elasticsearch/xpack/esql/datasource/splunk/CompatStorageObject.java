@@ -9,7 +9,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 /**
  * {@link StorageObject} with the parts of the SPI that differ between Elasticsearch releases
- * (Elasticsearch 9.5.7 and later). Build.gradle picks this source set or es-pre-9.5.7 by esVersion.
+ * (Elasticsearch 9.5.7 up to 9.6.0). Build.gradle picks the compat source set by esVersion.
  */
 interface CompatStorageObject extends StorageObject {
 
