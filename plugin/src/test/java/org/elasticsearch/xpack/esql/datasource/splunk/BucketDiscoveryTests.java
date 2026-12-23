@@ -131,4 +131,44 @@ class BucketDiscoveryTests {
         assertArrayEquals(new long[] { 1709251199, 1709251100 }, BucketDiscovery.nameRange("db_1709251199_1709251100_3_G"));
         assertNull(BucketDiscovery.nameRange("11~AAA"));
     }
+
+    /** Real SmartStore paths: the hash directories are the first four hex digits of sha1("<id>~<guid>"). */
+    private static final String GUID = "3634C173-9F7B-56F9-8BE7-97D480BE777B";
+
+    @Test
+    void smartStoreHashDirectoryNamedDb() {
+        // sha1("315~<GUID>") starts with db95: the old scan took the outer db/ for the index directory
+        assertEquals("botsv3", BucketDiscovery.indexFor("botsv3/db/db/95/315~" + GUID, "volume", null));
+        // Splunk's own example (Hurricane Labs, Splunk 7.3): sha1("3~ABE42D9B-...") starts with 00b9
+        assertEquals("_internal", BucketDiscovery.indexFor("_internal/db/00/b9/3~ABE42D9B-B567-46D9-8773-73D389146EDD", "standalone", null));
+    }
+
+    @Test
+    void smartStoreIndexIgnoresWhatIsAboveIt() {
+        String bucket = "db/db/95/315~" + GUID;
+        assertEquals("botsv3", BucketDiscovery.indexFor("botsv3/" + bucket, "volume", null));
+        assertEquals("botsv3", BucketDiscovery.indexFor("prod/us-east/splunk/volume/botsv3/" + bucket, "x", null));
+        assertEquals("botsv3", BucketDiscovery.indexFor("db/botsv3/" + bucket, "x", null), "a prefix directory named db");
+        assertEquals("botsv3", BucketDiscovery.indexFor(bucket, "botsv3", null), "resource at the index directory");
+        assertEquals("db", BucketDiscovery.indexFor("db/" + bucket, "volume", null), "an index named db");
+    }
+
+    @Test
+    void smartStoreLookalikesFallBackToTheGeneralRules() {
+        // hash directories that don't match the id's sha1 (as in hand-made fixtures): the general rules, as before
+        assertEquals("main", BucketDiscovery.indexFor("main/db/2a/48/11~AAA", "volume", null));
+        assertEquals("idx", BucketDiscovery.indexFor("idx/db/7~G", "v", null));
+        // index_pattern still wins
+        assertEquals("custom", BucketDiscovery.indexFor("custom/archive/db/db/95/315~" + GUID, "v", java.util.regex.Pattern.compile("^([^/]+)/")));
+    }
+
+    @Test
+    void discoveryAndReaderAgreeOnTheIndex() throws IOException {
+        String dir = "smartstore/botsv3/db/db/95/315~" + GUID;
+        MemStore store = new MemStore().put(dir + "/guidSplunk-" + GUID + "/rawdata/journal.gz", "j")
+            .put("smartstore/botsv3/db/01/51/314~" + GUID + "/guidSplunk-" + GUID + "/rawdata/journal.gz", "j");
+        List<BucketDiscovery.BucketRef> all = BucketDiscovery.discover(store, "volume", null, null, -1, -1).buckets();
+        assertEquals(2, all.size());
+        assertTrue(all.stream().allMatch(b -> b.index().equals("botsv3")), all.toString());
+    }
 }

@@ -9,9 +9,13 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +46,7 @@ final class BucketDiscovery {
     private static final Pattern CLASSIC = Pattern.compile("^(db|rb)_(\\d+)_(\\d+)_(\\d+)(?:_(.+))?$");
     private static final Pattern SMARTSTORE = Pattern.compile("^(\\d+)~(.+)$");
     private static final Set<String> INDEX_PARENTS = Set.of("db", "colddb", "thaweddb");
+    private static final Pattern HASH_DIR = Pattern.compile("^[0-9a-f]{2}$");
 
     private BucketDiscovery() {}
 
@@ -318,18 +323,55 @@ final class BucketDiscovery {
         return indexFromPath(bucketDir, rootName);
     }
 
-    /** Component before db/colddb/thaweddb; else the bucket's parent directory; else the root's own name. */
+    /**
+     * A SmartStore bucket's index first ({@link #smartStoreIndex}); else the component before the last
+     * db/colddb/thaweddb; else the bucket's parent directory; else the root's own name.
+     */
     static String indexFromPath(String bucketDir, String rootName) {
         if (bucketDir.isEmpty()) {
             return "unknown";                                   // the root is a single bucket
         }
         String[] parts = bucketDir.split("/");
+        String smartStore = smartStoreIndex(parts, rootName);
+        if (smartStore != null) {
+            return smartStore;
+        }
         for (int i = parts.length - 1; i >= 0; i--) {
             if (INDEX_PARENTS.contains(parts[i])) {
                 return i > 0 ? parts[i - 1] : rootName;
             }
         }
         return parts.length >= 2 ? parts[parts.length - 2] : rootName;
+    }
+
+    /**
+     * The index of a SmartStore bucket, read from the end of its path, where Splunk alone decides the layout:
+     * {@code <index>/db/<h1>/<h2>/<id>~<guid>}, with {@code <h1><h2>} the first four hex digits of
+     * {@code sha1("<id>~<guid>")}. Whatever the volume path puts above {@code <index>} (bucket, prefixes, any depth)
+     * doesn't matter. Checking the hash keeps a hash directory named {@code db} (1 bucket in 256) from being taken
+     * for the {@code db} below the index. Null when the path isn't shaped like that, for the general rules to decide.
+     */
+    static String smartStoreIndex(String[] parts, String rootName) {
+        int n = parts.length;
+        if (n < 4 || SMARTSTORE.matcher(parts[n - 1]).matches() == false || "db".equals(parts[n - 4]) == false) {
+            return null;
+        }
+        String h1 = parts[n - 3], h2 = parts[n - 2];
+        if (HASH_DIR.matcher(h1).matches() == false || HASH_DIR.matcher(h2).matches() == false) {
+            return null;
+        }
+        if (sha1Hex(parts[n - 1]).startsWith(h1 + h2) == false) {
+            return null;
+        }
+        return n >= 5 ? parts[n - 5] : rootName;               // the resource points at the index directory itself
+    }
+
+    private static String sha1Hex(String s) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);                 // every JVM has SHA-1
+        }
     }
 
     static String parent(String path) {
