@@ -106,6 +106,19 @@ Or open **Discover** in ES|QL mode and run `FROM splunk_smartstore | LIMIT 100`.
 
 **Credentials:** put S3 credentials on the **dataset**, not the data source, because some Elasticsearch versions hand plugins data-source secrets still encrypted. Use a read-only IAM user scoped to the bucket: `GET /_query/dataset/<name>` shows the keys to anyone allowed to call it.
 
+### Upgrading from 0.3.2?
+
+- **A plain `http://` endpoint is refused** until you allow it: creating the data source or dataset fails, and existing datasets stop reading, with `endpoint [http://…] is plain http, which is refused unless the cluster setting [esql.datasource.splunk.allow_insecure_http] is true`. If your S3-compatible store (MinIO, SeaweedFS…) has no TLS, set it once for the cluster; it applies at once, without a restart:
+
+  ```
+  PUT /_cluster/settings
+  { "persistent": { "esql.datasource.splunk.allow_insecure_http": true } }
+  ```
+
+  AWS and other `https://` endpoints are not affected. See [Security](#security).
+- **A response body that stops arriving fails the query** after `read_timeout_ms` (60 seconds by default) with `S3 read of […] timed out: no data for 60000 ms (read_timeout_ms)`. Before, such a query waited for ever.
+- An `endpoint` that isn't an `http://` or `https://` URL with a host is refused when the dataset is created, not only when it is read.
+
 ### Upgrading from 0.2.x?
 
 0.3.0 reads datasets through Elasticsearch's file source instead of as a connector: from 9.5.6, Elasticsearch only reads `FROM <dataset>` that way ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)). Datasets created for 0.2.x no longer read: queries fail with `No handler found for source at path [splunks3://…]` (or `splunkfs://…`). Re-run each dataset's `PUT` with `/**` added to the end of its `resource`:
@@ -157,7 +170,7 @@ The S3 settings (`region`, `endpoint`, `access_key` and so on) don't apply to `s
 
 **Adding datasets in Kibana's UI:** you can add datasets there once the data source exists. End the resource with `/**`, and set **format** to **auto** or leave it empty; other formats such as `parquet` or `csv` are refused.
 
-On S3, typical errors are `No Splunk buckets (rawdata/journal*) found at [splunks3://…]` (nothing under that prefix: a typo, or an empty SmartStore index), `S3 GET […] returned HTTP 403: SignatureDoesNotMatch` or `InvalidAccessKeyId` (wrong credentials), and `HTTP 404: NoSuchBucket`. Only an S3 error's code and message are shown: when `endpoint` answers with anything else, the error is the status alone (`returned HTTP 403`).
+On S3, typical errors are `No Splunk buckets (rawdata/journal*) found at [splunks3://…]` (nothing under that prefix: a typo, or an empty SmartStore index), `S3 GET […] returned HTTP 403: SignatureDoesNotMatch` or `InvalidAccessKeyId` (wrong credentials), and `HTTP 404: NoSuchBucket`. Only an S3 error's code and message are shown: when `endpoint` answers with anything else, the error is the status alone (`returned HTTP 403`). `endpoint […] is plain http…` and `endpoint host […] is not allowed…` come from the cluster's [security settings](#security).
 
 ## Settings
 
@@ -166,7 +179,7 @@ Each setting can go on the data source or on the dataset. A dataset setting wins
 | setting | meaning |
 |---|---|
 | `region` | S3 region. Default `us-east-1`. |
-| `endpoint` | S3-compatible endpoint (MinIO, SeaweedFS…). Default: AWS. |
+| `endpoint` | S3-compatible endpoint (MinIO, SeaweedFS…), an `https://` URL. Default: AWS, `https://s3.<region>.amazonaws.com`. `http://` and the hosts it may name are up to the cluster's [security settings](#security). |
 | `path_style` | Path-style S3 URLs. Default `true` when `endpoint` is set. |
 | `access_key`, `secret_key`, `session_token` | Static S3 credentials. Omit them for a public bucket. |
 | `earliest`, `latest` | Epoch seconds or ISO-8601. Buckets outside the range are skipped, and so are events outside it. |
@@ -174,7 +187,8 @@ Each setting can go on the data source or on the dataset. A dataset setting wins
 | `index_pattern` | Regex over the bucket's path; group 1 is the index name. Use it for frozen archives in custom directory trees. |
 | `fields` | `auto` (default) discovers indexed fields by sampling buckets, up to 20,000 names. You can also give `none`, a list such as `user,src_ip`, or `auto,extra_field`. |
 | `timestamp_field` | What fills `@timestamp`. Default `splunk.time` (Splunk's `_time`). Also accepts `splunk.index_time`, or an indexed field holding ISO-8601 or epoch values. |
-| `connect_timeout_ms`, `request_timeout_ms` | S3 timeouts. Defaults 5000 and 300000. `connect_timeout_ms` is kept between 100 and 120000. |
+| `connect_timeout_ms`, `request_timeout_ms` | S3 timeouts for connecting and for a response to begin. Defaults 5000 and 300000. `connect_timeout_ms` is kept between 100 and 120000. |
+| `read_timeout_ms` | How long an S3 response may send nothing before the query fails. Default 60000, kept between 1000 and 600000. It is not a limit on the whole read: a large bucket may take as long as it needs while data keeps arriving. |
 
 ### Where the buckets can live
 
@@ -191,6 +205,43 @@ Example of `index_pattern` for an archive laid out as `<year>/<month>/<index>/<b
 ```
 "settings": { "index_pattern": "^[^/]+/[^/]+/([^/]+)/" }
 ```
+
+## Security
+
+A dataset's `endpoint` makes Elasticsearch nodes send requests to it, signed with the dataset's credentials. Whoever may create data sources and datasets therefore chooses where the nodes connect. Two cluster settings limit that:
+
+| cluster setting | meaning |
+|---|---|
+| `esql.datasource.splunk.allowed_endpoints` | The hosts an endpoint may name. Default: empty, any host. |
+| `esql.datasource.splunk.allow_insecure_http` | Whether an `http://` endpoint is accepted. Default `false`: `https://` only. |
+
+Both are dynamic. Set them with the cluster settings API, which is also the way on Elastic Cloud Hosted, or in `elasticsearch.yml` on every node:
+
+```
+PUT /_cluster/settings
+{ "persistent": {
+    "esql.datasource.splunk.allowed_endpoints": ["*.amazonaws.com", "minio.internal:9000"] } }
+```
+
+An entry of `allowed_endpoints` is one of:
+
+- `s3.eu-west-1.amazonaws.com`: that host, on any port;
+- `*.amazonaws.com`: every name below `amazonaws.com`, however many labels deep, but not `amazonaws.com` itself;
+- either with a port, `minio.internal:9000` or `*.internal:9000`: that port only. An endpoint without a port is on 443 (`https`) or 80 (`http`).
+
+A host can also be an IP address, an IPv6 one in brackets (`[::1]:9000`). Names compare without case. Nothing is resolved: a name and the address it resolves to are different hosts, so list endpoints the way datasets write them. An entry that is none of these (a URL, a path, a `*` elsewhere) is refused when the setting is changed.
+
+What is matched is the host and port of `endpoint`. Without `endpoint`, that is AWS's `s3.<region>.amazonaws.com` on 443: once the list is not empty, AWS has to be in it too, as `*.amazonaws.com` or region by region. With `path_style: false` the request goes to `<bucket>.<endpoint host>`, which is allowed along with the endpoint's host.
+
+An endpoint that is not allowed is refused when the data source or dataset is created, and again each time a dataset is read, before anything is sent: tightening the settings stops existing datasets too. `splunkfs://` datasets have no endpoint and are not affected (they are limited by `path.repo`).
+
+Also:
+
+- **Redirects are not followed.** An endpoint that answers with a redirect fails the query (`returned HTTP 301`); it can't send the node on to another host.
+- **Only S3 errors are quoted.** From anything else an endpoint answers, an error shows the status alone.
+- **A stalled endpoint doesn't hold a query open**: see `connect_timeout_ms`, `request_timeout_ms` and `read_timeout_ms` in [Settings](#settings).
+- **Credentials** are stored with the dataset and shown by `GET /_query/dataset/<name>`: use a read-only key scoped to the bucket (see [Connect your buckets](#connect-your-buckets)). Over `http://` the data, and the request signatures made with the key, travel unencrypted.
+- **What the buckets contain** is read within limits: see [Limitations](#limitations).
 
 ## Columns
 
@@ -243,7 +294,7 @@ ES_VERSION=9.6.0 ./build-plugin.sh      # another version
 
 ### End-to-end tests
 
-[`e2e/run.sh`](e2e/run.sh) tests the plugin in a real Elasticsearch against buckets a real Splunk wrote. It starts Splunk Enterprise (`splunk/splunk`), which indexes generated events into SmartStore indexes on a local S3 server (SeaweedFS), one per journal compression (gzip, zstd, lz4), and into a classic index on a volume Elasticsearch mounts read-only for `splunkfs://`. For each Elasticsearch version it then creates the data source and datasets as above and checks counts, columns, indexed fields, time filters and bucket skipping against Splunk's own search results, plus the errors for empty, missing and corrupt buckets and wrong credentials.
+[`e2e/run.sh`](e2e/run.sh) tests the plugin in a real Elasticsearch against buckets a real Splunk wrote. It starts Splunk Enterprise (`splunk/splunk`), which indexes generated events into SmartStore indexes on a local S3 server (SeaweedFS), one per journal compression (gzip, zstd, lz4), and into a classic index on a volume Elasticsearch mounts read-only for `splunkfs://`. For each Elasticsearch version it then creates the data source and datasets as above and checks counts, columns, indexed fields, time filters and bucket skipping against Splunk's own search results, plus the errors for empty, missing and corrupt buckets and wrong credentials, and that the [security settings](#security) refuse a plain `http://` endpoint (which the local S3 server is, so the test then allows it) and one outside `allowed_endpoints`.
 
 ```bash
 e2e/run.sh --local 9.5.4 9.6.0          # zips built from this checkout

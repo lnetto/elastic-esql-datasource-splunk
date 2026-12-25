@@ -54,6 +54,7 @@ final class S3BucketStore implements BucketStore {
     private final String secretKey;
     private final String sessionToken;
     private final Duration requestTimeout;
+    private final Duration readTimeout;
     private final HttpClient client;
 
     S3BucketStore(
@@ -66,7 +67,8 @@ final class S3BucketStore implements BucketStore {
         String secretKey,
         String sessionToken,
         Duration connectTimeout,
-        Duration requestTimeout
+        Duration requestTimeout,
+        Duration readTimeout
     ) {
         this.bucket = bucket;
         this.prefix = prefix.isEmpty() || prefix.endsWith("/") ? prefix : prefix + "/";
@@ -77,6 +79,7 @@ final class S3BucketStore implements BucketStore {
         this.secretKey = secretKey;
         this.sessionToken = sessionToken;
         this.requestTimeout = requestTimeout;
+        this.readTimeout = readTimeout;
         synchronized (CLIENTS) {
             this.client = CLIENTS.computeIfAbsent(connectTimeout, S3BucketStore::newClient);
         }
@@ -104,7 +107,8 @@ final class S3BucketStore implements BucketStore {
 
     private static HttpClient newClient(Duration connectTimeout) {
         // HTTP/1.1: the JDK client otherwise attempts an h2c upgrade on plaintext connections,
-        // which MinIO and some proxies mishandle.
+        // which MinIO and some proxies mishandle. No redirects: the endpoint is checked against the
+        // cluster's EndpointPolicy, and a redirect would lead away from the host that passed.
         return HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(connectTimeout)
@@ -211,6 +215,13 @@ final class S3BucketStore implements BucketStore {
             }
             r.close();
         } catch (XMLStreamException | NumberFormatException e) {
+            // the parser keeps what the stream threw as its "nested" exception, not always as the cause
+            Throwable cause = e instanceof XMLStreamException x && x.getNestedException() != null ? x.getNestedException() : e.getCause();
+            for (; cause != null; cause = cause.getCause()) {
+                if (cause instanceof StoreException stalled) {
+                    throw stalled;              // the response stopped arriving: nothing wrong with what did
+                }
+            }
             throw new IOException("unparseable ListObjectsV2 response from " + describe(), e);
         }
         return truncated ? next : null;
@@ -234,7 +245,11 @@ final class S3BucketStore implements BucketStore {
         return send(prefix + key, Map.of(), position);
     }
 
-    /** GET; a {@code position} of 0 or more asks for the object from that byte on (an unsigned Range header). */
+    /**
+     * GET; a {@code position} of 0 or more asks for the object from that byte on (an unsigned Range header).
+     * {@code request_timeout_ms} bounds the wait for the response's headers, {@code read_timeout_ms} every wait for
+     * more of its body ({@link StallTimeoutInputStream}).
+     */
     private InputStream send(String objectKey, Map<String, String> query, long position) throws IOException {
         String canonicalPath = (pathStyle ? "/" + uriEncode(bucket, false) : "") + "/" + uriEncode(objectKey, false);
         String host = pathStyle ? endpoint.getHost() : bucket + "." + endpoint.getHost();
@@ -264,9 +279,10 @@ final class S3BucketStore implements BucketStore {
             throw new IOException("interrupted calling " + describe(), e);
         }
         int status = response.statusCode();
+        InputStream body = new StallTimeoutInputStream(response.body(), readTimeout, objectKey.isEmpty() ? bucket : objectKey);
         if (status != 200 && (status != 206 || position <= 0)) {
             String error;
-            try (InputStream err = response.body()) {
+            try (InputStream err = body) {
                 error = new String(err.readNBytes(2048), StandardCharsets.UTF_8);
             }
             String detail = s3Error(error);
@@ -275,7 +291,7 @@ final class S3BucketStore implements BucketStore {
                 "S3 GET [" + (objectKey.isEmpty() ? bucket : objectKey) + "] returned HTTP " + status + (detail.isEmpty() ? "" : ": " + detail)
             );
         }
-        return response.body();
+        return body;
     }
 
     /** What an S3 error code looks like (AccessDenied, NoSuchBucket, XAmzContentSHA256Mismatch...). */

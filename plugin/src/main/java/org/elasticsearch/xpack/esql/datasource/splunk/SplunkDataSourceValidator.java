@@ -22,6 +22,9 @@ final class SplunkDataSourceValidator implements DataSourceValidator {
     private static final Set<String> KEYS = SplunkConfig.USER_KEYS;
 
     static final String FORMAT_KEY = "format";
+    private static final String ENDPOINT_KEY = "endpoint";
+    /** What the S3 endpoint is made of: the AWS one is built from the region. */
+    private static final Set<String> ENDPOINT_KEYS = Set.of(ENDPOINT_KEY, "region");
     /** What Kibana's Data Federation UI may send as a dataset's format: "auto" or nothing. */
     private static final Set<String> NO_FORMAT = Set.of("", "auto");
 
@@ -39,19 +42,34 @@ final class SplunkDataSourceValidator implements DataSourceValidator {
         if (datasourceSettings == null || datasourceSettings.isEmpty()) {
             return Map.of();
         }
-        ValidationException errors = new ValidationException();
+        checkDatasource(datasourceSettings);
         Map<String, DataSourceSetting> out = new HashMap<>();
         for (Map.Entry<String, Object> e : datasourceSettings.entrySet()) {
-            if (KEYS.contains(e.getKey()) == false) {
-                errors.addValidationError("unknown setting [" + e.getKey() + "] for data source type [splunk]; recognised: " + KEYS);
-                continue;
-            }
             out.put(e.getKey(), new DataSourceSetting(e.getValue(), SECRET_KEYS.contains(e.getKey())));
+        }
+        return out;
+    }
+
+    /** Throws for a setting that isn't one, and for an endpoint the cluster's settings refuse ({@link EndpointPolicy}). */
+    static void checkDatasource(Map<String, Object> datasourceSettings) {
+        ValidationException errors = new ValidationException();
+        for (String key : datasourceSettings.keySet()) {
+            if (KEYS.contains(key) == false) {
+                errors.addValidationError("unknown setting [" + key + "] for data source type [splunk]; recognised: " + KEYS);
+            }
+        }
+        // Refused here already, not only on the datasets that use it.
+        Object endpoint = datasourceSettings.get(ENDPOINT_KEY);
+        if (endpoint != null && endpoint.toString().isEmpty() == false) {
+            try {
+                EndpointPolicy.current().check(endpoint.toString());
+            } catch (IllegalArgumentException e) {
+                errors.addValidationError(e.getMessage());
+            }
         }
         if (errors.validationErrors().isEmpty() == false) {
             throw errors;
         }
-        return out;
     }
 
     @Override
@@ -60,6 +78,22 @@ final class SplunkDataSourceValidator implements DataSourceValidator {
         String resource,
         Map<String, Object> datasetSettings
     ) {
+        // The data source's endpoint and region say where a dataset that sets neither is read from, which the
+        // cluster's settings may not allow (EndpointPolicy).
+        Map<String, Object> inherited = new HashMap<>();
+        if (datasourceSettings != null) {
+            for (String key : ENDPOINT_KEYS) {
+                DataSourceSetting value = datasourceSettings.get(key);
+                if (value != null && value.rawValue() != null) {
+                    inherited.put(key, value.rawValue());
+                }
+            }
+        }
+        return validateDataset(resource, datasetSettings, inherited);
+    }
+
+    /** @param inherited the data source's {@code endpoint} and {@code region}, where it sets them */
+    static Map<String, Object> validateDataset(String resource, Map<String, Object> datasetSettings, Map<String, Object> inherited) {
         ValidationException errors = new ValidationException();
         if (SplunkConfig.handles(resource) == false) {
             errors.addValidationError(
@@ -102,7 +136,9 @@ final class SplunkDataSourceValidator implements DataSourceValidator {
         }
         if (errors.validationErrors().isEmpty()) {
             try {
-                SplunkConfig.parse(resource, settings);
+                Map<String, Object> effective = new HashMap<>(settings);
+                effective.put(SplunkConfig.DATASOURCE_ENVELOPE_KEY, inherited);
+                SplunkConfig.parse(resource, effective);
             } catch (IllegalArgumentException e) {
                 errors.addValidationError(e.getMessage());
             }

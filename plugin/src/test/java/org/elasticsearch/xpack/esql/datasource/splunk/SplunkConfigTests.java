@@ -4,9 +4,12 @@
 package org.elasticsearch.xpack.esql.datasource.splunk;
 
 import org.elasticsearch.common.ValidationException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -15,6 +18,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SplunkConfigTests {
+
+    /** As the cluster settings are once plain http is allowed (the e2e's S3 server): see {@link EndpointPolicyTests}. */
+    @BeforeEach
+    void allowHttp() {
+        EndpointPolicy.set(List.of(), true);
+    }
+
+    @AfterEach
+    void defaults() {
+        EndpointPolicy.set(List.of(), false);
+    }
 
     @Test
     void rootDropsTheGlob() {
@@ -95,5 +109,17 @@ class SplunkConfigTests {
         assertEquals(100, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", 1)).connectTimeout().toMillis());
         assertEquals(100, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", -5)).connectTimeout().toMillis());
         assertEquals(120_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", "86400000")).connectTimeout().toMillis());
+    }
+
+    @Test
+    void readTimeoutIsKeptInRange() {
+        assertEquals(60_000, SplunkConfig.parse("splunks3://b/v/**", Map.of()).readTimeout().toMillis());
+        assertEquals(5_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("read_timeout_ms", 5_000)).readTimeout().toMillis());
+        assertEquals(1_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("read_timeout_ms", 0)).readTimeout().toMillis());
+        assertEquals(1_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("read_timeout_ms", -1)).readTimeout().toMillis());
+        assertEquals(600_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("read_timeout_ms", "86400000")).readTimeout().toMillis());
+        // a data source or dataset may set it
+        SplunkDataSourceValidator.checkDatasource(Map.of("read_timeout_ms", 30_000));
+        new SplunkDataSourceValidator().validateDataset(Map.of(), "splunks3://b/v/**", Map.of("read_timeout_ms", 30_000));
     }
 }

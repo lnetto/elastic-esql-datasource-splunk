@@ -166,6 +166,11 @@ test_version() {
   es_up || return 1
   check "plugin installed" "$ZIP_PREFIX" "$(es GET '/_cat/plugins?h=component' | sort -u | grep -x "$ZIP_PREFIX" || true)"
 
+  # README "Security": a plain http endpoint, as the S3 server here is, is refused until the cluster setting allows it
+  check "http endpoint refused by default" "~plain http.*esql\\.datasource\\.splunk\\.allow_insecure_http" \
+    "$(put /_query/data_source/splunk '{ "type": "splunk", "settings": { "endpoint": "http://s3:8333" } }')"
+  check "allow_insecure_http set" "true" "$(put /_cluster/settings '{ "persistent": { "esql.datasource.splunk.allow_insecure_http": true } }')"
+
   # README "Connect your buckets": endpoint on the data source, credentials on the datasets, resources end in /**
   check "create data source" "true" "$(put /_query/data_source/splunk '{ "type": "splunk", "settings": { "endpoint": "http://s3:8333" } }')"
   local creds="\"access_key\": \"$S3_ACCESS\", \"secret_key\": \"$S3_SECRET\""
@@ -260,6 +265,23 @@ test_version() {
   check "format auto: rows" "${SPL_COUNT[$FS_INDEX]}" "$(val 'FROM auto | STATS n = COUNT(*)' n)"
   check "unknown setting refused" "~unknown dataset setting \\[bogus\\]" \
     "$(put /_query/dataset/bogus '{ "data_source": "splunk", "resource": "splunkfs:///mnt/splunk/x/**", "settings": { "bogus": "1" } }')"
+
+  # README "Security": esql.datasource.splunk.allowed_endpoints. An endpoint outside it is refused when a dataset is
+  # created and when one made earlier is read; splunkfs has no endpoint. Last, as it stops every S3 dataset reading.
+  check "allowed_endpoints: not a host refused" "~esql\\.datasource\\.splunk\\.allowed_endpoints" \
+    "$(put /_cluster/settings '{ "persistent": { "esql.datasource.splunk.allowed_endpoints": ["http://s3:8333"] } }')"
+  check "allowed_endpoints set without the endpoint" "true" \
+    "$(put /_cluster/settings '{ "persistent": { "esql.datasource.splunk.allowed_endpoints": ["*.amazonaws.com", "s3:9000"] } }')"
+  check "endpoint outside allowed_endpoints: dataset refused" "~endpoint host \\[s3:8333\\] is not allowed .*allowed_endpoints" \
+    "$(put /_query/dataset/not_allowed "{ \"data_source\": \"splunk\", \"resource\": \"splunks3://smartstore/volume/**\", \"settings\": { $creds } }")"
+  check "endpoint outside allowed_endpoints: query refused" "~endpoint host \\[s3:8333\\] is not allowed .*allowed_endpoints" \
+    "$(err <<<"$(q 'FROM e2e_gzip | STATS n = COUNT(*)')")"
+  check "allowed_endpoints: splunkfs still reads" "${SPL_COUNT[$FS_INDEX]}" "$(val "FROM $FS_INDEX | STATS n = COUNT(*)" n)"
+  check "allowed_endpoints set with the endpoint" "true" \
+    "$(put /_cluster/settings '{ "persistent": { "esql.datasource.splunk.allowed_endpoints": ["*.amazonaws.com", "s3:8333"] } }')"
+  check "endpoint in allowed_endpoints: rows" "${SPL_COUNT[e2e_gzip]}" "$(val 'FROM e2e_gzip | STATS n = COUNT(*)' n)"
+  check "allow_insecure_http unset" "true" "$(put /_cluster/settings '{ "persistent": { "esql.datasource.splunk.allow_insecure_http": null } }')"
+  check "http endpoint no longer allowed: query refused" "~plain http.*allow_insecure_http" "$(err <<<"$(q 'FROM e2e_gzip | STATS n = COUNT(*)')")"
 }
 
 main

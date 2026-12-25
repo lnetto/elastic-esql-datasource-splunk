@@ -4,6 +4,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.splunk;
 
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
@@ -12,6 +13,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -29,6 +32,19 @@ import java.util.Set;
 public class SplunkDataSourcePlugin extends Plugin implements DataSourcePlugin {
 
     private static final Set<String> SCHEMES = Set.of(SplunkConfig.FS_SCHEME, SplunkConfig.S3_SCHEME);
+
+    /** The cluster settings saying which S3 endpoints a dataset may name ({@link EndpointPolicy}). */
+    @Override
+    public List<Setting<?>> getSettings() {
+        return List.of(EndpointPolicy.ALLOWED_ENDPOINTS, EndpointPolicy.ALLOW_INSECURE_HTTP);
+    }
+
+    /** No components: this is where a plugin gets the cluster settings, on every node, before any query runs. */
+    @Override
+    public Collection<?> createComponents(PluginServices services) {
+        EndpointPolicy.watch(services.clusterService().getClusterSettings());
+        return List.of();
+    }
 
     @Override
     public Set<String> supportedSchemes() {
