@@ -25,6 +25,8 @@ import java.util.List;
  *       end lies behind the cursor throws {@link CorruptJournalException} instead of
  *       silently desynchronising and emitting garbage events.</li>
  *   <li>Opcode 0 is explicitly treated as padding (real journals carry a lot of it).</li>
+ *   <li>Bounded memory: whoever can write a journal chooses every length and count in it, so each is checked
+ *       against a limit far above what Splunk writes, and nothing is allocated for bytes that haven't arrived.</li>
  * </ul>
  *
  * <p>Usage: {@code while (decoder.next(event)) { ... }} — the {@link Event} is reused
@@ -57,9 +59,25 @@ final class JournalDecoder implements Closeable {
 
     /** Guard against a corrupt length field asking us to allocate gigabytes. */
     static final int MAX_EVENT_BYTES = 256 * 1024 * 1024;
+    /**
+     * Longest host, source, sourcetype or indexed-field string. They are names, paths and tokens: the longest in
+     * BOTSv3 and in Splunk 10's own indexes is a 216-byte source.
+     */
+    static final int MAX_STRING_BYTES = 1024 * 1024;
+    /**
+     * Entries and bytes the four string tables hold together; they stay in memory while the journal is read. The
+     * largest seen in a real bucket (Splunk's _introspection, 1.4 GB of journal): 6,600 entries, 0.5 MB.
+     */
+    static final int MAX_TABLE_ENTRIES = 4_000_000;
+    static final long MAX_TABLE_BYTES = 256L * 1024 * 1024;
+    /** Indexed fields of one event. _introspection events, the widest seen, carry 2,279. */
+    static final int MAX_EVENT_FIELDS = 1_000_000;
+    /** Bytes of _raw one event's fields may copy; those 2,279 fields copy 12.6 KB of a 115 KB event. */
+    static final long MAX_EVENT_FIELD_BYTES = 64L * 1024 * 1024;
 
     private final InputStream in;
     private final boolean decodeFields;
+    private final long maxTableBytes;
     private final byte[] buf = new byte[64 * 1024];
     private int bufPos;
     private int bufLen;
@@ -69,6 +87,8 @@ final class JournalDecoder implements Closeable {
     private final List<byte[]> sources = new ArrayList<>();
     private final List<byte[]> sourcetypes = new ArrayList<>();
     private final List<byte[]> strings = new ArrayList<>();
+    private int tableEntries;
+    private long tableBytes;
 
     private byte[] activeHost = Event.EMPTY;
     private byte[] activeSource = Event.EMPTY;
@@ -77,8 +97,14 @@ final class JournalDecoder implements Closeable {
     private long baseIndexTime;
 
     JournalDecoder(InputStream in, boolean decodeFields) {
+        this(in, decodeFields, MAX_TABLE_BYTES);
+    }
+
+    /** With another limit on the string tables' bytes, for tests. */
+    JournalDecoder(InputStream in, boolean decodeFields, long maxTableBytes) {
         this.in = in;
         this.decodeFields = decodeFields;
+        this.maxTableBytes = maxTableBytes;
     }
 
     /** A decoded event. Byte arrays for host/source/sourcetype are shared table entries — do not mutate. */
@@ -157,8 +183,22 @@ final class JournalDecoder implements Closeable {
     }
 
     private void newString(int opcode) throws IOException {
-        int len = checkedLength(readUVarint(), "string");
-        byte[] s = readBytes(len);
+        long claimed = readUVarint();
+        if (claimed < 0 || claimed > MAX_STRING_BYTES) {
+            throw new CorruptJournalException("string length " + Long.toUnsignedString(claimed) + " out of range at offset " + position);
+        }
+        int len = (int) claimed;
+        if (opcode == NEW_STRING && decodeFields == false) {
+            skip(len);                   // only indexed fields refer to these
+            return;
+        }
+        tableBytes += len;
+        if (++tableEntries > MAX_TABLE_ENTRIES || tableBytes > maxTableBytes) {
+            throw new CorruptJournalException(
+                "string tables exceed " + MAX_TABLE_ENTRIES + " entries or " + maxTableBytes + " bytes at offset " + position
+            );
+        }
+        byte[] s = len == 0 ? Event.EMPTY : readBytes(len);
         switch (opcode) {
             case NEW_HOST -> hosts.add(stripPrefix(s, HOST_PREFIX));
             case NEW_SOURCE -> sources.add(stripPrefix(s, SOURCE_PREFIX));
@@ -180,6 +220,11 @@ final class JournalDecoder implements Closeable {
         long indexTimeDiff = readUVarint();
         long subSeconds = readUVarint();
         long metaCount = readUVarint();
+        if (metaCount < 0 || metaCount > MAX_EVENT_FIELDS) {
+            throw new CorruptJournalException(
+                "event declares " + Long.toUnsignedString(metaCount) + " indexed fields (limit " + MAX_EVENT_FIELDS + ") at offset " + position
+            );
+        }
 
         e.fields.clear();
         e.slices.clear();
@@ -247,10 +292,7 @@ final class JournalDecoder implements Closeable {
             throw new CorruptJournalException("event at offset " + position + " ends before its header (" + msgLen + ")");
         }
         int len = checkedLength(msgLen, "event");
-        if (e.raw.length < len) {
-            e.raw = new byte[Math.max(len, Math.min(MAX_EVENT_BYTES, e.raw.length * 2))];
-        }
-        readFully(e.raw, len);
+        e.raw = readFully(e.raw, len);
         e.rawLength = len;
         if (pendingSlices > 0) {
             resolveSlices(e);
@@ -267,7 +309,21 @@ final class JournalDecoder implements Closeable {
     }
 
     /** Fills the null value placeholders of (length, offset) fields with the slice of _raw they point at. */
-    private static void resolveSlices(Event e) {
+    private void resolveSlices(Event e) throws CorruptJournalException {
+        long total = 0;                 // at most MAX_EVENT_FIELDS slices of at most MAX_EVENT_BYTES: no overflow
+        for (int i = 0; i < e.slices.size(); i += 2) {
+            long len = e.slices.get(i);
+            long off = e.slices.get(i + 1);
+            if (off >= 0 && len >= 0 && len <= e.rawLength && off <= e.rawLength - len) {
+                total += len;
+            }
+        }
+        if (total > MAX_EVENT_FIELD_BYTES) {
+            throw new CorruptJournalException(
+                "indexed fields of the event ending at offset " + position + " copy " + total + " bytes of it (limit "
+                    + MAX_EVENT_FIELD_BYTES + ")"
+            );
+        }
         int s = 0;
         for (int i = 1; i < e.fields.size(); i += 2) {
             if (e.fields.get(i) != null) {
@@ -360,6 +416,9 @@ final class JournalDecoder implements Closeable {
     }
 
     private void skip(long n) throws IOException {
+        if (n < 0) {                     // a varint of 2^63 or more
+            throw new CorruptJournalException("length " + Long.toUnsignedString(n) + " out of range at offset " + position);
+        }
         while (n > 0) {
             if (bufPos == bufLen && fill() == false) {
                 throw new EOFException("journal truncated at offset " + position);
@@ -371,24 +430,33 @@ final class JournalDecoder implements Closeable {
         }
     }
 
-    private void readFully(byte[] dst, int len) throws IOException {
+    /**
+     * Reads {@code len} bytes into {@code dst}, or into a larger array when it is too small, and returns the one read
+     * into. It grows as the bytes arrive, to at most twice what has arrived: a length the journal only claims
+     * allocates nothing.
+     */
+    private byte[] readFully(byte[] dst, int len) throws IOException {
         int off = 0;
         while (off < len) {
             if (bufPos == bufLen && fill() == false) {
                 throw new EOFException("journal truncated at offset " + position);
             }
             int step = Math.min(len - off, bufLen - bufPos);
+            if (dst.length < off + step) {
+                int grown = (int) Math.min(MAX_EVENT_BYTES, Math.max(dst.length * 2L, off + step));
+                dst = off == 0 ? new byte[grown] : Arrays.copyOf(dst, grown);
+            }
             System.arraycopy(buf, bufPos, dst, off, step);
             bufPos += step;
             off += step;
             position += step;
         }
+        return dst;
     }
 
     private byte[] readBytes(int len) throws IOException {
-        byte[] out = new byte[len];
-        readFully(out, len);
-        return out;
+        byte[] out = readFully(new byte[Math.min(len, buf.length)], len);
+        return out.length == len ? out : Arrays.copyOf(out, len);
     }
 
     private int checkedLength(long len, String what) throws CorruptJournalException {
