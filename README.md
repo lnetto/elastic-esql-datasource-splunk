@@ -157,7 +157,7 @@ The S3 settings (`region`, `endpoint`, `access_key` and so on) don't apply to `s
 
 **Adding datasets in Kibana's UI:** you can add datasets there once the data source exists. End the resource with `/**`, and set **format** to **auto** or leave it empty; other formats such as `parquet` or `csv` are refused.
 
-On S3, typical errors are `No Splunk buckets (rawdata/journal*) found at [splunks3://…]` (nothing under that prefix: a typo, or an empty SmartStore index), `S3 GET […] returned HTTP 403: SignatureDoesNotMatch` or `InvalidAccessKeyId` (wrong credentials), and `HTTP 404: NoSuchBucket`.
+On S3, typical errors are `No Splunk buckets (rawdata/journal*) found at [splunks3://…]` (nothing under that prefix: a typo, or an empty SmartStore index), `S3 GET […] returned HTTP 403: SignatureDoesNotMatch` or `InvalidAccessKeyId` (wrong credentials), and `HTTP 404: NoSuchBucket`. Only an S3 error's code and message are shown: when `endpoint` answers with anything else, the error is the status alone (`returned HTTP 403`).
 
 ## Settings
 
@@ -172,9 +172,9 @@ Each setting can go on the data source or on the dataset. A dataset setting wins
 | `earliest`, `latest` | Epoch seconds or ISO-8601. Buckets outside the range are skipped, and so are events outside it. |
 | `index` | Report this index name for every bucket. |
 | `index_pattern` | Regex over the bucket's path; group 1 is the index name. Use it for frozen archives in custom directory trees. |
-| `fields` | `auto` (default) discovers indexed fields by sampling buckets. You can also give `none`, a list such as `user,src_ip`, or `auto,extra_field`. |
+| `fields` | `auto` (default) discovers indexed fields by sampling buckets, up to 20,000 names. You can also give `none`, a list such as `user,src_ip`, or `auto,extra_field`. |
 | `timestamp_field` | What fills `@timestamp`. Default `splunk.time` (Splunk's `_time`). Also accepts `splunk.index_time`, or an indexed field holding ISO-8601 or epoch values. |
-| `connect_timeout_ms`, `request_timeout_ms` | S3 timeouts. Defaults 5000 and 300000. |
+| `connect_timeout_ms`, `request_timeout_ms` | S3 timeouts. Defaults 5000 and 300000. `connect_timeout_ms` is kept between 100 and 120000. |
 
 ### Where the buckets can live
 
@@ -229,6 +229,7 @@ FROM splunk_smartstore | WHERE @timestamp >= ?_tstart AND @timestamp <= ?_tend
 
 - Read-only; it reads the journal only. Events removed with Splunk's `| delete` still appear, and metrics indexes return nothing, because their data lives in tsidx files.
 - Each dataset resource has to be a bucket tree ending in `/**`. A single bucket or journal can't be a dataset on its own; point at its parent directory, and use `earliest`/`latest` or `index_pattern` to narrow it down.
+- Whoever can write to the bucket tree chooses what the plugin reads, so it reads within limits, all far above what Splunk writes. A journal beyond one fails with `does not decode`: an event over 256 MiB or with more than 1,000,000 indexed fields, a host, source, sourcetype or field string over 1 MiB, or more than 4,000,000 such strings (256 MiB) in one bucket. Sampling for `fields: auto` skips a field name over 1,024 bytes and stops at 20,000 names (4 MiB); name others in `fields`. A `receipt.json` over 1 MiB is ignored, as a missing one is. An S3 listing fails after 50 million objects.
 - Frozen buckets that a custom coldToFrozenScript packed into .tar, .tar.gz or .zip files are skipped. Splunk's default frozen format (a plain bucket directory) and its compressed journals (gzip, zstd, lz4) are fully supported.
 
 ## Build from source
