@@ -275,7 +275,8 @@ final class JournalDecoder implements Closeable {
             }
             long len = e.slices.get(s++);
             long off = e.slices.get(s++);
-            if (off >= 0 && len >= 0 && off + len <= e.rawLength) {
+            // both are 64-bit values from the journal: compared without adding them, since the sum can overflow
+            if (off >= 0 && len >= 0 && len <= e.rawLength && off <= e.rawLength - len) {
                 e.fields.set(i, Arrays.copyOfRange(e.raw, (int) off, (int) (off + len)));
             } else {
                 e.fields.set(i, Event.EMPTY);   // out of range: keep the key, don't invent a value
