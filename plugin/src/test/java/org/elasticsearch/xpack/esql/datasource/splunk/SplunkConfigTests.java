@@ -72,4 +72,28 @@ class SplunkConfigTests {
         assertThrows(ValidationException.class, () -> v.validateDataset(Map.of(), "splunks3://b/v/**", Map.of("index_pattern", "no-group")));
         assertFalse(SplunkConfig.isGlob("splunks3://b/volume"));
     }
+
+    @Test
+    void toStringLeavesTheSecretsOut() {
+        SplunkConfig cfg = SplunkConfig.parse(
+            "splunks3://b/volume/**",
+            Map.of("access_key", "AKIAEXAMPLE", "secret_key", "wJalrXUtnFEMI", "session_token", "FwoGZXIvYXdzEB")
+        );
+        String s = cfg.toString();
+        assertFalse(s.contains("wJalrXUtnFEMI"), s);
+        assertFalse(s.contains("FwoGZXIvYXdzEB"), s);
+        assertTrue(s.contains("splunks3://b/volume"), s);
+        assertTrue(s.contains("AKIAEXAMPLE"), s);
+        // nothing to hide, and nothing that reads as if there were
+        assertFalse(SplunkConfig.parse("splunkfs:///mnt/splunk/**", Map.of()).toString().contains("secretKey=<set>"));
+    }
+
+    @Test
+    void connectTimeoutIsKeptInRange() {
+        assertEquals(5_000, SplunkConfig.parse("splunks3://b/v/**", Map.of()).connectTimeout().toMillis());
+        assertEquals(250, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", 250)).connectTimeout().toMillis());
+        assertEquals(100, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", 1)).connectTimeout().toMillis());
+        assertEquals(100, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", -5)).connectTimeout().toMillis());
+        assertEquals(120_000, SplunkConfig.parse("splunks3://b/v/**", Map.of("connect_timeout_ms", "86400000")).connectTimeout().toMillis());
+    }
 }
