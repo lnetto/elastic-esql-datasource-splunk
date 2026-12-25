@@ -20,11 +20,12 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -76,14 +77,30 @@ final class S3BucketStore implements BucketStore {
         this.secretKey = secretKey;
         this.sessionToken = sessionToken;
         this.requestTimeout = requestTimeout;
-        this.client = CLIENTS.computeIfAbsent(connectTimeout, S3BucketStore::newClient);
+        synchronized (CLIENTS) {
+            this.client = CLIENTS.computeIfAbsent(connectTimeout, S3BucketStore::newClient);
+        }
     }
+
+    static final int MAX_CLIENTS = 8;
 
     /**
      * One client per connect timeout, shared by every store: a query opens a store per bucket it reads, and a JDK
-     * client holds a selector thread until it is collected.
+     * client holds a selector thread until it is collected. The timeout is a setting, so only the {@link #MAX_CLIENTS}
+     * most recently used are kept; one that is dropped lives on while a store still reads through it.
      */
-    private static final Map<Duration, HttpClient> CLIENTS = new ConcurrentHashMap<>();
+    private static final Map<Duration, HttpClient> CLIENTS = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Duration, HttpClient> eldest) {
+            return size() > MAX_CLIENTS;
+        }
+    };
+
+    static int clientCount() {
+        synchronized (CLIENTS) {
+            return CLIENTS.size();
+        }
+    }
 
     private static HttpClient newClient(Duration connectTimeout) {
         // HTTP/1.1: the JDK client otherwise attempts an h2c upgrade on plaintext connections,
@@ -105,11 +122,29 @@ final class S3BucketStore implements BucketStore {
         return list(sink, "/");
     }
 
-    /** ListObjectsV2 under the prefix (one level with a delimiter); true when the prefix holds any object at all. */
+    /**
+     * A listing ends when the store says so, and an endpoint that always says there is more must not keep a query
+     * listing forever. 50 million objects is every file of some three million SmartStore buckets (journal, tsidx,
+     * bloom filter, metadata and receipt: about fifteen each) under one dataset; listing them takes the 50,000 requests
+     * of 1,000 keys this allows.
+     */
+    static final int MAX_LIST_PAGES = 50_000;
+    static final long MAX_LIST_KEYS = 50_000_000L;
+
     private boolean list(Consumer<Entry> sink, String delimiter) throws IOException {
+        return list(sink, delimiter, MAX_LIST_PAGES, MAX_LIST_KEYS);
+    }
+
+    /** ListObjectsV2 under the prefix (one level with a delimiter); true when the prefix holds any object at all. */
+    boolean list(Consumer<Entry> sink, String delimiter, int maxPages, long maxKeys) throws IOException {
         String token = null;
         boolean[] any = new boolean[1];
+        long[] keys = new long[1];
+        int pages = 0;
         do {
+            if (++pages > maxPages) {
+                throw new IOException("ListObjectsV2 of " + describe() + " did not end after " + maxPages + " pages");
+            }
             Map<String, String> query = new TreeMap<>();
             query.put("list-type", "2");
             query.put("max-keys", "1000");
@@ -123,14 +158,15 @@ final class S3BucketStore implements BucketStore {
                 query.put("continuation-token", token);
             }
             try (InputStream body = send("", query, -1)) {
-                token = parseListPage(body, sink, delimiter == null, any);
+                token = parseListPage(body, sink, delimiter == null, any, keys, maxKeys);
             }
         } while (token != null);
         return any[0];
     }
 
     /** Emits the page's entries; returns the continuation token or null on the last page. */
-    private String parseListPage(InputStream body, Consumer<Entry> sink, boolean onlyInteresting, boolean[] any) throws IOException {
+    private String parseListPage(InputStream body, Consumer<Entry> sink, boolean onlyInteresting, boolean[] any, long[] keys, long maxKeys)
+        throws IOException {
         XMLInputFactory factory = XMLInputFactory.newFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -147,6 +183,9 @@ final class S3BucketStore implements BucketStore {
                     String name = r.getLocalName();
                     switch (name) {
                         case "Contents" -> {
+                            if (++keys[0] > maxKeys) {
+                                throw new IOException("ListObjectsV2 of " + describe() + " returned more than " + maxKeys + " objects");
+                            }
                             key = null;
                             size = -1;
                             modified = 0;
@@ -230,22 +269,35 @@ final class S3BucketStore implements BucketStore {
             try (InputStream err = response.body()) {
                 error = new String(err.readNBytes(2048), StandardCharsets.UTF_8);
             }
+            String detail = s3Error(error);
             throw new BucketStore.StoreException(
                 status,
-                "S3 GET [" + (objectKey.isEmpty() ? bucket : objectKey) + "] returned HTTP " + status + ": " + s3Error(error)
+                "S3 GET [" + (objectKey.isEmpty() ? bucket : objectKey) + "] returned HTTP " + status + (detail.isEmpty() ? "" : ": " + detail)
             );
         }
         return response.body();
     }
 
-    /** The code and message of an S3 error document ("AccessDenied: Access Denied."), or the raw body when it isn't one. */
+    /** What an S3 error code looks like (AccessDenied, NoSuchBucket, XAmzContentSHA256Mismatch...). */
+    private static final Pattern S3_CODE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+    static final int MAX_ERROR_MESSAGE = 200;
+
+    /**
+     * The code and message of an S3 error document ("AccessDenied: Access Denied."), or nothing when the body isn't
+     * one. The endpoint is a setting: it can name any HTTP service the node reaches, and what that service answers is
+     * not for the user who wrote the query to read.
+     */
     static String s3Error(String body) {
         String code = between(body, "<Code>", "</Code>");
-        String message = between(body, "<Message>", "</Message>");
-        if (code == null) {
-            return body.isBlank() ? "(no body)" : body.strip();
+        if (code == null || S3_CODE.matcher(code).matches() == false) {
+            return "";
         }
-        return message == null ? code : code + ": " + message;
+        String message = between(body, "<Message>", "</Message>");
+        if (message == null) {
+            return code;
+        }
+        message = message.strip().replaceAll("\\s+", " ");
+        return code + ": " + (message.length() > MAX_ERROR_MESSAGE ? message.substring(0, MAX_ERROR_MESSAGE) + "..." : message);
     }
 
     private static String between(String s, String open, String close) {

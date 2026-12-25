@@ -49,6 +49,19 @@ record SplunkConfig(
     Duration requestTimeout
 ) {
 
+    /**
+     * Without the secret key and session token, which a record's own toString would put into any message or log line
+     * it ends up in.
+     */
+    @Override
+    public String toString() {
+        return "SplunkConfig[location=" + location + ", index=" + index + ", earliest=" + earliest + ", latest=" + latest
+            + ", fields=" + fields + ", autoFields=" + autoFields + ", indexPattern=" + indexPattern + ", timestampField=" + timestampField
+            + ", s3Endpoint=" + s3Endpoint + ", s3Region=" + s3Region + ", s3PathStyle=" + s3PathStyle + ", accessKey=" + accessKey
+            + ", secretKey=" + (secretKey == null ? null : "<set>") + ", sessionToken=" + (sessionToken == null ? null : "<set>")
+            + ", connectTimeout=" + connectTimeout + ", requestTimeout=" + requestTimeout + "]";
+    }
+
     static final String FS_SCHEME = "splunkfs";
     static final String S3_SCHEME = "splunks3";
     static final String TYPE = "splunk";
@@ -95,6 +108,10 @@ record SplunkConfig(
         reader.add(ROOT_KEY);
         READER_KEYS = Set.copyOf(reader);
     }
+
+    /** {@code connect_timeout_ms} is kept in this range: each distinct value has an HTTP client of its own. */
+    static final long MIN_CONNECT_TIMEOUT_MS = 100;
+    static final long MAX_CONNECT_TIMEOUT_MS = 120_000;
 
     /** Internal names for the two built-in timestamps (timestamp_field also accepts their column names). */
     static final String TIME = "_time";
@@ -253,7 +270,7 @@ record SplunkConfig(
             str(config, "access_key", null),
             str(config, "secret_key", null),
             str(config, "session_token", null),
-            Duration.ofMillis(lng(config, "connect_timeout_ms", 5_000L)),
+            Duration.ofMillis(Math.max(MIN_CONNECT_TIMEOUT_MS, Math.min(MAX_CONNECT_TIMEOUT_MS, lng(config, "connect_timeout_ms", 5_000L)))),
             Duration.ofMillis(lng(config, "request_timeout_ms", 300_000L))
         );
     }
