@@ -9,6 +9,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -25,9 +26,15 @@ class BucketDiscoveryTests {
     /** An in-memory store: key -> bytes. */
     static final class MemStore implements BucketStore {
         final Map<String, byte[]> objects = new TreeMap<>();
+        /** Every key opened, in order. */
+        final List<String> opened = new ArrayList<>();
 
         MemStore put(String key, String content) {
-            objects.put(key, content.getBytes(StandardCharsets.UTF_8));
+            return put(key, content.getBytes(StandardCharsets.UTF_8));
+        }
+
+        MemStore put(String key, byte[] content) {
+            objects.put(key, content);
             return this;
         }
 
@@ -53,6 +60,7 @@ class BucketDiscoveryTests {
 
         @Override
         public InputStream open(String key) throws IOException {
+            opened.add(key);
             byte[] b = objects.get(key);
             if (b == null) {
                 throw new StoreException(404, "no " + key);
@@ -170,5 +178,38 @@ class BucketDiscoveryTests {
         List<BucketDiscovery.BucketRef> all = BucketDiscovery.discover(store, "volume", null, null, -1, -1).buckets();
         assertEquals(2, all.size());
         assertTrue(all.stream().allMatch(b -> b.index().equals("botsv3")), all.toString());
+    }
+
+    @Test
+    void oversizedReceiptIsIgnoredWithoutFetchingIt() throws IOException {
+        String key = "main/db/2a/48/11~AAA/receipt.json";
+        // valid JSON saying January, like RECEIPT, but 2 MiB of it
+        String receipt = "{\"manifest\":{\"path\":\"db_1706745600_1704067200_11_AAA\"},\"pad\":\"" + "x".repeat(2 * 1024 * 1024) + "\"}";
+        MemStore store = new MemStore().put(key, receipt).put("main/db/2a/48/11~AAA/guidSplunk-B/rawdata/journal.zst", "b");
+        // March only: without the receipt the bucket's range is unknown, so it stays
+        List<BucketDiscovery.BucketRef> march = BucketDiscovery.discover(store, "volume", null, null, 1709251000, -1).buckets();
+        assertEquals(1, march.size());
+        assertEquals(BucketDiscovery.UNKNOWN, march.get(0).newest());
+        assertFalse(store.opened.contains(key), "the listing gave its size");
+        // read without a listing (bucket skipping at read time): the read itself stops at the limit
+        assertNull(BucketDiscovery.readReceipt(store, key));
+        assertArrayEquals(new long[] { 1706745600L, 1704067200L }, BucketDiscovery.receiptRange(BucketDiscovery.readReceipt(
+            new MemStore().put(key, RECEIPT), key)));
+    }
+
+    @Test
+    void digitRunsTooLongForALongAreNotRangesOrSlices() throws IOException {
+        String huge = "9".repeat(25);
+        MemStore store = new MemStore().put("idx/db/db_" + huge + "_1_5/rawdata/journal.gz", "a")
+            .put("idx/db/db_1709251199_1709251100_3/rawdata/journal.gz", "b")
+            .put("idx/db/7~G/guidSplunk-X/rawdata/0", "c")
+            .put("idx/db/7~G/guidSplunk-X/rawdata/" + huge, "d");
+        List<BucketDiscovery.BucketRef> buckets = BucketDiscovery.discover(store, "volume", null, null, -1, -1).buckets();
+        assertEquals(List.of("db_1709251199_1709251100_3", "7~G", "db_" + huge + "_1_5"), buckets.stream().map(BucketDiscovery.BucketRef::bucketId).toList());
+        assertEquals(List.of("idx/db/7~G/guidSplunk-X/rawdata/0"), buckets.get(1).journalKeys());
+        assertEquals(BucketDiscovery.UNKNOWN, buckets.get(2).newest());
+        assertEquals(BucketDiscovery.UNKNOWN, buckets.get(2).oldest());
+        assertNull(BucketDiscovery.nameRange("db_" + huge + "_1_5"));
+        assertNull(BucketDiscovery.receiptRange(Map.of("manifest", Map.of("path", "db_1_" + huge + "_5"))));
     }
 }

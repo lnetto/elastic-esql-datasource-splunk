@@ -7,6 +7,7 @@ package org.elasticsearch.xpack.esql.datasource.splunk;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -43,7 +44,15 @@ final class BucketDiscovery {
 
     static final long UNKNOWN = -1;
 
-    private static final Pattern CLASSIC = Pattern.compile("^(db|rb)_(\\d+)_(\\d+)_(\\d+)(?:_(.+))?$");
+    /** The times are epoch seconds, parsed as longs: a longer digit run is not a time, and the name not a bucket's. */
+    private static final Pattern CLASSIC = Pattern.compile("^(db|rb)_(\\d{1,18})_(\\d{1,18})_(\\d+)(?:_(.+))?$");
+    /** A SmartStore journal slice is named by its byte offset; no longer run of digits is one. */
+    private static final int MAX_SLICE_DIGITS = 18;
+    /**
+     * A receipt lists the bucket's objects: a few kilobytes. One larger than this is not read, which costs what a
+     * missing one does, the pruning and dedupe hints.
+     */
+    static final int MAX_RECEIPT_BYTES = 1024 * 1024;
     private static final Pattern SMARTSTORE = Pattern.compile("^(\\d+)~(.+)$");
     private static final Set<String> INDEX_PARENTS = Set.of("db", "colddb", "thaweddb");
     private static final Pattern HASH_DIR = Pattern.compile("^[0-9a-f]{2}$");
@@ -110,14 +119,14 @@ final class BucketDiscovery {
     ) throws IOException {
         // bucketDir -> contentDir (bucketDir itself, or a guidSplunk-* copy) -> journal entries
         Map<String, Map<String, List<BucketStore.Entry>>> candidates = new TreeMap<>();
-        Map<String, String> receipts = new HashMap<>();
+        Map<String, BucketStore.Entry> receipts = new HashMap<>();
         boolean rootExists = store.list(e -> {
             String key = e.key();
             int slash = key.lastIndexOf('/');
             String name = key.substring(slash + 1);
             String dir = slash < 0 ? "" : key.substring(0, slash);
             if (name.equals("receipt.json")) {
-                receipts.put(dir, key);
+                receipts.put(dir, e);
                 return;
             }
             // dir is .../rawdata for real buckets; a loose journal.* makes its own dir the bucket
@@ -135,7 +144,9 @@ final class BucketDiscovery {
             }
             Map<String, List<BucketStore.Entry>> copies = b.getValue();
 
-            String receiptKey = receipts.get(bucketDir);
+            BucketStore.Entry listed = receipts.get(bucketDir);
+            // the listing knows the size: an oversized receipt is not even fetched
+            String receiptKey = listed == null || listed.size() > MAX_RECEIPT_BYTES ? null : listed.key();
             Map<String, Object> receipt = null;
             String contentDir;
             if (copies.size() == 1) {
@@ -233,7 +244,7 @@ final class BucketDiscovery {
                     bestRank = rank;
                     best = f.key();
                 }
-            } else {
+            } else if (name.length() <= MAX_SLICE_DIGITS && BucketStore.isDigits(name)) {
                 slices.add(f);
             }
         }
@@ -270,7 +281,11 @@ final class BucketDiscovery {
 
     static Map<String, Object> readReceipt(BucketStore store, String key) {
         try (InputStream in = store.open(key)) {
-            return XContentHelper.convertToMap(XContentType.JSON.xContent(), in, false);
+            byte[] json = in.readNBytes(MAX_RECEIPT_BYTES + 1);
+            if (json.length > MAX_RECEIPT_BYTES) {
+                return null;
+            }
+            return XContentHelper.convertToMap(XContentType.JSON.xContent(), new ByteArrayInputStream(json), false);
         } catch (Exception e) {
             return null;   // a missing or odd receipt only costs us pruning/dedupe hints
         }
