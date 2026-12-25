@@ -399,6 +399,9 @@ final class JournalStreams {
                     block = new byte[maxBlock];
                 }
                 if (uncompressed) {
+                    if (size > maxBlock) {                 // the bound above allows for a compressed block's overhead
+                        throw new IOException("LZ4 block size " + size + " exceeds frame maximum " + maxBlock);
+                    }
                     readFully(block, size);
                     blockLen = size;
                 } else {
@@ -406,7 +409,11 @@ final class JournalStreams {
                         compressed = new byte[size];
                     }
                     readFully(compressed, size);
-                    blockLen = decompressor.decompress(compressed, 0, size, block, 0, block.length);
+                    try {
+                        blockLen = decompressor.decompress(compressed, 0, size, block, 0, block.length);
+                    } catch (RuntimeException e) {         // aircompressor's MalformedInputException is unchecked
+                        throw new IOException("corrupt LZ4 block: " + e.getMessage(), e);
+                    }
                 }
                 if (blockChecksum) {
                     in.skipNBytes(4);

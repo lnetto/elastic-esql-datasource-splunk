@@ -5,6 +5,7 @@
 package org.elasticsearch.xpack.esql.datasource.splunk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -307,13 +308,23 @@ final class JournalCursor implements CloseableIterator<Page> {
                 }
             }
         } catch (IOException e) {
-            long at = decoder == null ? 0 : decoder.position();
             if (e instanceof BucketStore.StoreException se) {
                 throw CompatErrors.storage(path, se.status(), "Failed to read Splunk journal [" + path + "]: " + e.getMessage());
             }
-            throw CompatErrors.malformed(path, "Splunk journal [" + path + "] does not decode at offset " + at + ": " + e.getMessage());
+            throw malformed(e);
+        } catch (ElasticsearchException e) {
+            throw e;                            // already an error for the user (the store failed mid-read)
+        } catch (RuntimeException e) {
+            // corrupt bytes can also fail unchecked, in a decompressor (aircompressor's MalformedInputException) or an index
+            throw malformed(e);
         }
         return false;
+    }
+
+    private RuntimeException malformed(Exception e) {
+        long at = decoder == null ? 0 : decoder.position();
+        String detail = e instanceof IOException ? e.getMessage() : e.toString();
+        return CompatErrors.malformed(path, "Splunk journal [" + path + "] does not decode at offset " + at + ": " + detail);
     }
 
     private void closeDecoder() {
