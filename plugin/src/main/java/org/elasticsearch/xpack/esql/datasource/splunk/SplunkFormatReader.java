@@ -25,14 +25,22 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -44,7 +52,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>The schema is the same for every bucket of a dataset: the fixed columns plus {@code splunk.fields.*} for the
  * indexed fields found by sampling buckets across the whole dataset ({@link FieldDiscovery}, cached for
- * {@link #FIELD_CACHE_MILLIS}). Rows come out in the columns and types the query was planned with.
+ * {@link #FIELD_CACHE_MILLIS} per dataset definition and store). Rows come out in the columns and types the query was planned with.
  *
  * <p>Pruning: the dataset's {@code earliest}/{@code latest} drop buckets when they are listed; a WHERE clause on
  * {@code splunk.time}/{@code @timestamp} or {@code splunk.index} skips a bucket whose name (or SmartStore receipt)
@@ -98,36 +106,109 @@ final class SplunkFormatReader implements CompatFormatReader {
         );
     }
 
-    /** Discovered field names per dataset definition; every query plans, sampling shouldn't happen every time. */
-    private static final Map<String, CachedFields> FIELD_CACHE = new ConcurrentHashMap<>();
-    private static final Map<String, Object> FIELD_LOCKS = new ConcurrentHashMap<>();
     static final long FIELD_CACHE_MILLIS = TimeUnit.MINUTES.toMillis(10);
+    /** Dataset definitions whose field names are kept; each holds at most what {@link FieldDiscovery} lets a sample hold. */
+    static final int FIELD_CACHE_MAX = 64;
+
+    /**
+     * Discovered field names per dataset definition and store, node-wide: every query plans, sampling shouldn't happen
+     * every time. A sampling that is under way or done, least recently used first, and the first out when there are
+     * more than {@link #FIELD_CACHE_MAX}. Guarded by itself, and never held while a store is read: a store that is
+     * slow to answer keeps only the queries of its own dataset waiting, on the one sampling they share.
+     */
+    private static final Map<List<Object>, CompletableFuture<CachedFields>> FIELD_CACHE = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<List<Object>, CompletableFuture<CachedFields>> eldest) {
+            return size() > FIELD_CACHE_MAX;
+        }
+    };
 
     /** Names kept as a sorted list: a copied Set would lose the order and reshuffle the schema. */
     private record CachedFields(List<String> names, long expiresAt) {}
 
+    static int fieldCacheSize() {
+        synchronized (FIELD_CACHE) {
+            return FIELD_CACHE.size();
+        }
+    }
+
+    /**
+     * Everything that changes which buckets are sampled, and which store they are read from: the same
+     * {@code splunks3://bucket/prefix} at another endpoint, or seen with other credentials, is another dataset's data.
+     * A list, not a joined string, so no setting's value can be taken for another's. The secret key itself is not kept.
+     */
+    static List<Object> fieldCacheKey(SplunkConfig cfg, Map<String, Object> effective) {
+        return Arrays.asList(
+            cfg.location(),
+            Objects.toString(effective.get("index"), null),
+            Objects.toString(effective.get("index_pattern"), null),
+            Objects.toString(effective.get("earliest"), null),
+            Objects.toString(effective.get("latest"), null),
+            cfg.s3Endpoint(),
+            cfg.s3Region(),
+            cfg.s3PathStyle(),
+            credentialsDigest(cfg.accessKey(), cfg.secretKey())
+        );
+    }
+
+    private static String credentialsDigest(String... credentials) {
+        try {
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            for (String c : credentials) {
+                sha256.update((c == null ? "" : c).getBytes(StandardCharsets.UTF_8));
+                sha256.update((byte) (c == null ? 0 : 1));
+            }
+            return HexFormat.of().formatHex(sha256.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);                 // every JVM has SHA-256
+        }
+    }
+
+    private static boolean stale(CompletableFuture<CachedFields> sampling, long now) {
+        return sampling.isDone() && (sampling.isCompletedExceptionally() || sampling.join().expiresAt() <= now);
+    }
+
     private List<String> discoveredFields(SplunkConfig cfg, StoragePath path) {
-        // the key covers everything that changes which buckets are sampled (not credentials)
-        Map<String, Object> eff = SplunkConfig.effective(config);
-        String key = cfg.location() + "|" + eff.get("index") + "|" + eff.get("index_pattern") + "|" + eff.get("earliest") + "|"
-            + eff.get("latest");
-        synchronized (FIELD_LOCKS.computeIfAbsent(key, k -> new Object())) {
-            long now = System.currentTimeMillis();
-            CachedFields cached = FIELD_CACHE.get(key);
-            if (cached != null && cached.expiresAt() > now) {
-                return cached.names();
+        List<Object> key = fieldCacheKey(cfg, SplunkConfig.effective(config));
+        long now = System.currentTimeMillis();
+        CompletableFuture<CachedFields> sampling;
+        CompletableFuture<CachedFields> mine = null;
+        synchronized (FIELD_CACHE) {
+            sampling = FIELD_CACHE.get(key);
+            if (sampling == null || stale(sampling, now)) {
+                FIELD_CACHE.values().removeIf(other -> stale(other, now));
+                sampling = mine = new CompletableFuture<>();
+                FIELD_CACHE.put(key, mine);
             }
-            List<String> names;
-            try (BucketStore store = cfg.openStore()) {
-                List<BucketDiscovery.BucketRef> buckets = BucketDiscovery.discover(store, cfg).buckets();
-                names = List.copyOf(FieldDiscovery.sample(store, buckets));    // TreeSet order
-            } catch (BucketStore.StoreException e) {
-                throw CompatErrors.storage(path, e.status(), "Failed to sample Splunk buckets at [" + cfg.location() + "]: " + e.getMessage());
-            } catch (IOException e) {
-                throw CompatErrors.storage(path, 0, "Failed to sample Splunk buckets at [" + cfg.location() + "]: " + e);
+        }
+        if (mine == null) {
+            try {
+                return sampling.join().names();
+            } catch (CompletionException e) {
+                throw e.getCause() instanceof RuntimeException failure ? failure : e;
             }
-            FIELD_CACHE.put(key, new CachedFields(names, now + FIELD_CACHE_MILLIS));
+        }
+        try {
+            List<String> names = sample(cfg, path);
+            mine.complete(new CachedFields(names, now + FIELD_CACHE_MILLIS));
             return names;
+        } catch (RuntimeException | Error e) {
+            synchronized (FIELD_CACHE) {
+                FIELD_CACHE.remove(key, mine);                  // a failure is not cached: the next query tries again
+            }
+            mine.completeExceptionally(e);
+            throw e;
+        }
+    }
+
+    private static List<String> sample(SplunkConfig cfg, StoragePath path) {
+        try (BucketStore store = cfg.openStore()) {
+            List<BucketDiscovery.BucketRef> buckets = BucketDiscovery.discover(store, cfg).buckets();
+            return List.copyOf(FieldDiscovery.sample(store, buckets));    // TreeSet order
+        } catch (BucketStore.StoreException e) {
+            throw CompatErrors.storage(path, e.status(), "Failed to sample Splunk buckets at [" + cfg.location() + "]: " + e.getMessage());
+        } catch (IOException e) {
+            throw CompatErrors.storage(path, 0, "Failed to sample Splunk buckets at [" + cfg.location() + "]: " + e);
         }
     }
 
