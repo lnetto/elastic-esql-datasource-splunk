@@ -6,6 +6,8 @@ package org.elasticsearch.xpack.esql.datasource.splunk;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -31,6 +33,17 @@ class SplunkFormatReaderTests {
     static {
         // Elasticsearch classes log; outside a node, logging needs setting up first
         LogConfigurator.configureESLogging();
+    }
+
+    /** The fake S3 is plain http, which the cluster settings have to allow ({@link EndpointPolicyTests}). */
+    @BeforeEach
+    void allowHttp() {
+        EndpointPolicy.set(List.of(), true);
+    }
+
+    @AfterEach
+    void defaults() {
+        EndpointPolicy.set(List.of(), false);
     }
 
     private static final String JOURNAL = "/vol/idx/db/db_2_1_0/rawdata/journal";

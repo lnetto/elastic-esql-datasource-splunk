@@ -46,7 +46,8 @@ record SplunkConfig(
     String secretKey,
     String sessionToken,
     Duration connectTimeout,
-    Duration requestTimeout
+    Duration requestTimeout,
+    Duration readTimeout
 ) {
 
     /**
@@ -59,7 +60,7 @@ record SplunkConfig(
             + ", fields=" + fields + ", autoFields=" + autoFields + ", indexPattern=" + indexPattern + ", timestampField=" + timestampField
             + ", s3Endpoint=" + s3Endpoint + ", s3Region=" + s3Region + ", s3PathStyle=" + s3PathStyle + ", accessKey=" + accessKey
             + ", secretKey=" + (secretKey == null ? null : "<set>") + ", sessionToken=" + (sessionToken == null ? null : "<set>")
-            + ", connectTimeout=" + connectTimeout + ", requestTimeout=" + requestTimeout + "]";
+            + ", connectTimeout=" + connectTimeout + ", requestTimeout=" + requestTimeout + ", readTimeout=" + readTimeout + "]";
     }
 
     static final String FS_SCHEME = "splunkfs";
@@ -85,7 +86,8 @@ record SplunkConfig(
         "secret_key",
         "session_token",
         "connect_timeout_ms",
-        "request_timeout_ms"
+        "request_timeout_ms",
+        "read_timeout_ms"
     );
     /** What decides which buckets a dataset has, and the index each one reports. */
     static final Set<String> LISTING_KEYS = Set.of("index", "index_pattern", "earliest", "latest");
@@ -112,6 +114,12 @@ record SplunkConfig(
     /** {@code connect_timeout_ms} is kept in this range: each distinct value has an HTTP client of its own. */
     static final long MIN_CONNECT_TIMEOUT_MS = 100;
     static final long MAX_CONNECT_TIMEOUT_MS = 120_000;
+    /**
+     * {@code read_timeout_ms}, how long a response body may send nothing, is kept in this range: there is always a
+     * limit, or an endpoint that stops sending would hold a query open for good.
+     */
+    static final long MIN_READ_TIMEOUT_MS = 1_000;
+    static final long MAX_READ_TIMEOUT_MS = 600_000;
 
     /** Internal names for the two built-in timestamps (timestamp_field also accepts their column names). */
     static final String TIME = "_time";
@@ -253,6 +261,10 @@ record SplunkConfig(
         if (endpoint == null) {
             endpoint = "https://s3." + region + ".amazonaws.com";
         }
+        if (scheme.equals(S3_SCHEME)) {
+            // the AWS endpoint too: it is built from region, which is as much the user's to set as endpoint is
+            EndpointPolicy.current().check(endpoint);
+        }
         return new SplunkConfig(
             location,
             scheme,
@@ -271,28 +283,37 @@ record SplunkConfig(
             str(config, "secret_key", null),
             str(config, "session_token", null),
             Duration.ofMillis(Math.max(MIN_CONNECT_TIMEOUT_MS, Math.min(MAX_CONNECT_TIMEOUT_MS, lng(config, "connect_timeout_ms", 5_000L)))),
-            Duration.ofMillis(lng(config, "request_timeout_ms", 300_000L))
+            Duration.ofMillis(lng(config, "request_timeout_ms", 300_000L)),
+            Duration.ofMillis(Math.max(MIN_READ_TIMEOUT_MS, Math.min(MAX_READ_TIMEOUT_MS, lng(config, "read_timeout_ms", 60_000L))))
         );
     }
 
+    /**
+     * Opens the bucket tree. For S3 the endpoint is checked against the cluster's {@link EndpointPolicy} once more,
+     * before anything is sent to it: the settings may have changed since this config was parsed.
+     *
+     * @throws IllegalArgumentException when the endpoint is not allowed
+     */
     BucketStore openStore() {
         if (scheme.equals(FS_SCHEME)) {
             return new FsBucketStore(Path.of(root));
         }
+        URI endpoint = EndpointPolicy.current().check(s3Endpoint);
         int slash = root.indexOf('/');
         String bucket = slash < 0 ? root : root.substring(0, slash);
         String prefix = slash < 0 ? "" : root.substring(slash + 1);
         return new S3BucketStore(
             bucket,
             prefix,
-            URI.create(s3Endpoint),
+            endpoint,
             s3PathStyle,
             s3Region,
             accessKey,
             secretKey,
             sessionToken,
             connectTimeout,
-            requestTimeout
+            requestTimeout,
+            readTimeout
         );
     }
 
